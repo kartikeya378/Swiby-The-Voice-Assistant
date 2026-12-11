@@ -1,0 +1,123 @@
+# Strict allowlist and local app discovery rules for SystemAgent.
+# Transcribed speech is NEVER passed to a shell; apps only launch from
+# static config commands or verified local Windows shortcuts / AppsFolder IDs.
+
+apps:
+  notepad:
+    aliases:
+      - "notepad"
+      - "note pad"
+      - "text editor"
+      - "windows notepad"
+      - "microsoft notepad"
+    command:
+      - "notepad.exe"
+    app_id: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"
+    process_name: "notepad.exe"
+
+  calculator:
+    aliases:
+      - "calculator"
+      - "calc"
+    command:
+      - "calc.exe"
+    process_name: "CalculatorApp.exe"
+
+  chrome:
+    aliases:
+      - "chrome"
+      - "google chrome"
+      - "the browser"
+      - "browser"
+    command:
+      - "C:/Program Files/Google/Chrome/Application/chrome.exe"
+    process_name: "chrome.exe"
+
+  explorer:
+    aliases:
+      - "explorer"
+      - "file explorer"
+      - "files"
+    command:
+      - "explorer.exe"
+
+discovery:
+  enabled: true
+  scan_desktop: true
+  scan_start_menu: true
+  scan_apps_folder: true
+  blocked_names:
+    - "telegram"
+    - "telegram desktop"
+    - "settings"
+    - "wsl settings"
+    - "control panel"
+    - "administrative tools"
+    - "windows tools"
+    - "windows security"
+    - "windows backup"
+    - "pc health check"
+    - "feedback hub"
+    - "family"
+    - "xbox"
+    - "xbox console companion"
+    - "copilot"
+    - "word"
+    - "excel"
+    - "powerpoint"
+    - "access"
+    - "outlook"
+    - "onenote"
+    - "publisher"
+    - "database compare"
+    - "telemetry dashboard for office"
+    - "telemetry log for office"
+    - "office language preferences"
+    - "office upload center"
+  blocked_keywords:
+    - "telegram"
+    - "microsoft"
+    - "uninstall"
+  blocked_appid_prefixes:
+    - "TelegramMessengerLLP."
+    - "Microsoft.Office."
+    - "Microsoft.Bing"
+    - "Microsoft.Windows"
+    - "MicrosoftWindows."
+    - "Microsoft.Microsoft"
+    - "Microsoft.Todos"
+    - "Microsoft.SecHealthUI"
+    - "MSTeams_"
+    - "Clipchamp.Clipchamp"
+    - "windows.immersivecontrolpanel"
+    - "Microsoft.GamingApp"
+    - "Microsoft.XboxApp"
+    - "Microsoft.M365"
+    - "microsoft.windowscommunicationsapps"
+
+file_search:
+  directories:
+    - "~/Desktop"
+    - "~/Documents"
+    - "~/Downloads"
+  max_results: 10
+  max_depth: 4
+
+screenshots_dir: "data/screenshots"
+
+web:
+  allowed_domains:
+    - "api.open-meteo.com"
+    - "geocoding-api.open-meteo.com"
+    - "en.wikipedia.org"
+    # Approved RSS news feed domains (Phase A2 user-approved)
+    - "feeds.bbci.co.uk"
+    - "news.ycombinator.com"
+    - "feeds.arstechnica.com"
+    # Search-provider exception (Phase B): ddgs==9.16.1 contacts allowlisted
+    # DuckDuckGo & Wikipedia backends only; never fetches result URLs.
+    - "duckduckgo.com"
+    - "html.duckduckgo.com"
+    - "lite.duckduckgo.com"
+  # Feed list lives in config/rss_feeds.yaml (kept separate from code).
+  rss_feeds: []

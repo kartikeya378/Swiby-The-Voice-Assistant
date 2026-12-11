@@ -1,0 +1,38 @@
+# Swiby custom vocabulary and speech-recognition correction aliases.
+# Wake-word variants are stripped from the start of transcripts before intent matching.
+
+wake_words:
+  canonical: "swiby"
+  variants:
+    - "swiby"
+    - "swee-bee"
+    - "sweeby"
+    - "sweebee"
+    - "swibi"
+    - "swivy"
+    - "sweaty"
+    - "dooby"
+    - "doobie"
+    - "duby"
+    - "dubi"
+
+entries:
+  - word: "swiby"
+    heard_as:
+      - "swee-bee"
+      - "sweeby"
+      - "sweebee"
+      - "swibi"
+      - "swivy"
+      - "dooby"
+      - "doobie"
+  - word: "pycharm"
+    heard_as:
+      - "pachar"
+      - "i charm"
+      - "pie charm"
+      - "pi charm"
+  - word: "chrome"
+    heard_as:
+      - "cram"
+      - "krome"

@@ -1,0 +1,153 @@
+# Swiby Phase 1 configuration
+# All paths, models, and thresholds are defined here (never hardcoded).
+
+audio:
+  sample_rate: 16000
+  channels: 1
+  dtype: "float32"
+  block_size: 512            # 32 ms at 16 kHz (required by Silero VAD)
+  input_device: null         # null = system default microphone
+  output_device: null        # null = system default speaker
+  max_record_seconds: 15.0
+  auto_adapt_devices: true   # Automatically adapt when wired/Bluetooth earphones connect/disconnect
+  device_check_interval_s: 3.0
+  normalize_target_peak: 0.78 # Boost quiet/distant speech up to this peak before verify & STT
+  normalize_max_gain: 15.0   # Higher gain multiplier for wider room pickup radius
+
+hotkey:
+  push_to_talk: "<ctrl>+<alt>+s"
+  hard_mute: "<ctrl>+<alt>+m"
+
+wake:
+  enabled: true
+  backend: "vad_stt"                 # "vad_stt" (swiby/swee-bee/dooby) or "openwakeword"
+  model_path: "models/wake/swiby.onnx"
+  inference_framework: "onnx"
+  threshold: 0.20                    # Tuned via scripts/test_wake_word.py (real hits 0.15-0.88 vs <0.02 bg)
+  sensitivity: 0.5                   # Fallback if threshold is omitted [0.0, 1.0]
+  cooldown_seconds: 2.0              # Cooldown window after each wake trigger
+  pre_roll_seconds: 0.5              # Rolling pre-wake audio kept before trigger
+
+vad:
+  threshold: 0.22            # Speech probability threshold [0.0, 1.0] (lower = wider pickup)
+  min_speech_ms: 140         # Minimum speech duration to trigger onset
+  min_silence_ms: 950        # Trailing silence duration to end utterance
+  speech_pad_ms: 400         # Pre-roll audio kept before detected onset
+  no_speech_timeout_s: 5.0   # Abort if no speech starts within this window
+  min_speech_peak: 0.012     # Ignore quiet ambient clicks/hum below this raw peak amplitude
+
+stt:
+  model_size: "base"
+  device: "cpu"
+  compute_type: "int8"
+  language: "en"
+  beam_size: 5
+  condition_on_previous_text: false
+  no_speech_threshold: 0.5
+  initial_prompt: "Swiby, Swee-bee, Dooby. Voice commands: open Chrome, open PyCharm, open YouTube, open Notepad, open Purple Diary, set volume, set brightness, take a screenshot, take a note, set a timer, lock screen."
+  hotwords: "Swiby Swee-bee Dooby PyCharm YouTube Notepad Purple Diary"
+
+tts:
+  engine: "piper"
+  fallback_engine: "pyttsx3"
+  piper_model_path: "models/piper/en_US-lessac-medium.onnx"
+  piper_config_path: "models/piper/en_US-lessac-medium.onnx.json"
+  pyttsx3_rate: 175
+  pyttsx3_volume: 1.0
+
+security:
+  delete_audio_after_stt: true
+  speaker_verification_enabled: true
+  # Thresholds MUST come from running scripts/test_speaker_threshold.py
+  # (see docs/speaker_eval.md), NOT guesswork. Warn at startup if < 0.4.
+  speaker_threshold: 0.20
+  speaker_high_threshold: 0.35
+  # Lockout after 4 consecutive failures with exponential cooldown (30s, 2m, 10m)
+  # before requiring keyboard-password unlock.
+  max_failed_verifications: 4
+  lockout_cooldown_seconds: [30, 120, 600]
+  lockout_password_username: "lockout_password"
+  pin_username: "high_risk_pin"
+  keyring_master_key_username: "voiceprint_master_key"
+  speaker_model_source: "speechbrain/spkrec-ecapa-voxceleb"
+  speaker_model_dir: "models/speaker_ecapa"
+  speaker_device: "cpu"
+  keyring_service: "swiby.speaker_id"
+  keyring_username: "owner_voiceprint"
+  enrollment_phrases_count: 20
+  min_enroll_peak: 0.03
+  max_enroll_clip_peak: 0.99
+  min_enroll_seconds: 0.5
+  audit_log_path: "logs/audit.jsonl"
+
+debug:
+  save_last_wav: false
+  last_wav_path: "debug/last.wav"
+
+nlu:
+  vocabulary_path: "config/vocabulary.yaml"
+  intents_path: "config/intents.yaml"
+  wake_word_threshold: 78.0
+  fuzzy_threshold: 82.0
+  metaphone_min_score: 60.0
+  metaphone_bonus: 15.0
+  min_token_length: 3
+  rapidfuzz_threshold: 0.82          # Tier 2: RapidFuzz intent match threshold [0.0, 1.0]
+  semantic_threshold: 0.62           # Tier 3: MiniLM similarity confident match [0.0, 1.0]
+  low_confidence_threshold: 0.40     # Below semantic_threshold -> asks "Did you mean X?"
+  minilm_model_name: "sentence-transformers/all-MiniLM-L6-v2"
+  minilm_cache_dir: "models/minilm"
+  exit_phrases:
+    - "bye"
+    - "bye bye"
+    - "bye-bye"
+    - "goodbye"
+  speak_on_exit: false
+  followup_window_seconds: 8.0       # Follow-up commands skip wake word within this window (0 = off)
+
+kb:
+  db_path: "data/swiby.db"
+  encrypted: true
+  keyring_service: "swiby.kb"
+  keyring_key_username: "kb_sqlcipher_key"
+  minilm_model_name: "sentence-transformers/all-MiniLM-L6-v2"
+  minilm_cache_dir: "models/minilm"
+  embedding_dim: 384
+  fts_weight: 0.45
+  vector_weight: 0.55
+
+knowledge:
+  allowlist_path: "config/allowlist.yaml"
+  allowed_extensions: [".pdf", ".docx", ".txt", ".md"]
+  chunk_size_chars: 600
+  chunk_overlap_chars: 100
+  max_file_size_mb: 10.0
+  max_search_results: 5
+
+system:
+  allowlist_path: "config/allowlist.yaml"
+  default_volume_step: 10
+  default_brightness_step: 10
+
+productivity:
+  default_timer_minutes: 5
+
+orchestrator:
+  routines_path: "config/routines.yaml"
+  max_context_turns: 10
+  max_undo_entries: 10
+  retry_on_verify_failure: true
+
+web:
+  allowlist_path: "config/allowlist.yaml"
+  rss_feeds_path: "config/rss_feeds.yaml"
+  timeout_seconds: 10.0
+  user_agent: "Swiby-OfflineAssistant/1.0 (+local-owner)"
+  # Keep personal defaults empty; owner sets them by voice in KB preferences.
+  default_city: ""
+  default_currency: ""
+  weather_ttl_seconds: 3600
+  news_ttl_seconds: 1800
+  wikipedia_ttl_seconds: 604800
+  currency_ttl_seconds: 21600
+  search_ttl_seconds: 1800

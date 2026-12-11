@@ -1,0 +1,25 @@
+# Named voice routines executed step-by-step through Planner & PermissionGate.
+# Only pre-defined voice intents (allowlisted actions) may appear here.
+
+routines:
+  study mode:
+    description: "Mute audio, set comfortable brightness, open Notepad, and start a 25-minute timer"
+    steps:
+      - "mute"
+      - "set brightness to 60"
+      - "open notepad"
+      - "set a timer for 25 minutes"
+
+  work mode:
+    description: "Open Notepad and Chrome, and set volume to 40 percent"
+    steps:
+      - "set volume to 40"
+      - "open notepad"
+      - "open chrome"
+
+  break mode:
+    description: "Lower volume, set a 5-minute break timer, and check system status"
+    steps:
+      - "set volume to 25"
+      - "set a timer for 5 minutes"
+      - "system status"

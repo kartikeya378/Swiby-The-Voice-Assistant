@@ -1,0 +1,15 @@
+# Approved RSS news feeds for Swiby Web Agent.
+# Every feed domain must also be listed under web.allowed_domains in config/allowlist.yaml.
+feeds:
+  - name: "BBC World News"
+    url: "https://feeds.bbci.co.uk/news/world/rss.xml"
+    publisher: "BBC News"
+  - name: "BBC Technology"
+    url: "https://feeds.bbci.co.uk/news/technology/rss.xml"
+    publisher: "BBC News"
+  - name: "Hacker News Front Page"
+    url: "https://news.ycombinator.com/rss"
+    publisher: "Y Combinator"
+  - name: "Ars Technica"
+    url: "https://feeds.arstechnica.com/arstechnica/index"
+    publisher: "Ars Technica"

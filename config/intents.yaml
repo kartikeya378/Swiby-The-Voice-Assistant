@@ -1,0 +1,489 @@
+# Swiby NLU intents: exact phrases, regex patterns, and semantic example phrases.
+# Confidence thresholds live in config/settings.yaml under nlu:.
+
+intents:
+  plan_dry_run:
+    description: "Preview execution plan and step risk levels without executing"
+    exact: []
+    patterns:
+      - '^what would you do if i said[,:\s]+(?P<command>.+)$'
+      - '^dry run[,:\s]+(?P<command>.+)$'
+    examples:
+      - "what would you do if i said open notepad"
+      - "dry run study mode"
+
+  system_undo:
+    description: "Revert the most recent reversible action"
+    exact:
+      - "undo"
+      - "undo that"
+      - "undo last action"
+    patterns:
+      - '^(?:undo|revert)(?: that| the last action| last action)?$'
+    examples:
+      - "undo that"
+      - "revert the last action"
+
+  routine_list:
+    description: "List named automation routines"
+    exact:
+      - "list routines"
+      - "show routines"
+      - "what routines do you have"
+    patterns:
+      - '^(?:list|show) (?:my )?routines$'
+    examples:
+      - "list my routines"
+      - "show available routines"
+
+  routine_run:
+    description: "Execute a named routine step-by-step through the permission gate"
+    exact: []
+    patterns:
+      - '^(?:run|start|activate|enable) (?:the )?(?P<routine>[a-z0-9 _-]+?) routine$'
+      - '^(?:run|start|activate|enable) (?P<routine>.+? mode)$'
+    examples:
+      - "run study mode"
+      - "activate work mode"
+
+  system_exit:
+    description: "Exit Swiby immediately"
+    exact:
+      - "bye"
+      - "bye bye"
+      - "bye-bye"
+      - "goodbye"
+      - "exit swiby"
+      - "quit swiby"
+    patterns: []
+    examples:
+      - "goodbye"
+      - "exit swiby"
+      - "shut down swiby"
+
+  system_time:
+    description: "Tell the current time or date"
+    exact:
+      - "what time is it"
+      - "current time"
+      - "what is the date"
+      - "what is the time"
+    patterns:
+      - '^(?:tell me |what(?:\x27s| is) )?the (?:current )?(?P<kind>time|date)(?: today| now)?$'
+    examples:
+      - "the time"
+      - "what time is it right now"
+      - "tell me the current time"
+      - "what is today's date"
+      - "do you have the time"
+
+  system_status:
+    description: "Report CPU, memory, and battery status"
+    exact:
+      - "system status"
+      - "battery status"
+      - "what is the battery"
+    patterns:
+      - '^(?:check|show|get|what(?:\x27s| is)) (?:the |my )?(?P<metric>cpu|memory|ram|battery|system)(?: usage| status| level)?$'
+      - '^(?:open|running) (?:applications?|apps?)$'
+    examples:
+      - "my battery"
+      - "open applications"
+      - "how is the computer doing"
+      - "check battery percentage"
+      - "show cpu and memory usage"
+      - "is my laptop charged"
+
+  system_open_app:
+    description: "Launch an allowlisted desktop application"
+    exact: []
+    patterns:
+      - '^(?:open|launch|start) (?!applications?$|apps?$)(?P<app>[a-z0-9 ._+-]+)$'
+    examples:
+      - "open notepad"
+      - "launch calculator"
+      - "start the browser"
+
+  system_close_app:
+    description: "Close an allowlisted running application"
+    exact: []
+    patterns:
+      - '^(?:close|quit|stop) (?!the (?:music|audio|playback|media)$)(?!(?:music|audio|playback|media)$)(?P<app>[a-z0-9 ._+-]+)$'
+    examples:
+      - "close chrome"
+      - "close notepad"
+      - "stop the browser"
+      - "quit calculator"
+      - "close discord"
+
+  system_volume:
+    description: "Adjust or mute Windows system output volume"
+    exact:
+      - "mute"
+      - "unmute"
+      - "volume up"
+      - "volume down"
+      - "mute volume"
+      - "unmute volume"
+    patterns:
+      - '^(?:set|change|turn)? ?volume (?:to )?(?P<level>\d{1,3})(?: percent|%)?$'
+      - '^(?:turn )?volume (?P<direction>up|down)(?: by (?P<level>\d{1,3}))?$'
+      - '^(?P<action>increase|raise|lower|decrease) (?:the )?volume(?: by (?P<level>\d{1,3}))?$'
+      - '^(?P<action>mute|unmute)(?: the)?(?: volume| sound| audio)?$'
+    examples:
+      - "set volume to 50"
+      - "turn the volume up"
+      - "turn the volume down"
+      - "mute the speakers"
+      - "unmute speaker volume"
+
+  system_brightness:
+    description: "Adjust screen brightness percentage"
+    exact:
+      - "brightness up"
+      - "brightness down"
+    patterns:
+      - '^(?:set|change)? ?(?:screen )?brightness (?:to )?(?P<level>\d{1,3})(?: percent|%)?$'
+      - '^(?:turn )?(?:screen )?brightness (?P<direction>up|down)(?: by (?P<level>\d{1,3}))?$'
+      - '^(?P<action>increase|raise|lower|decrease|dim) (?:the )?(?:screen )?brightness(?: by (?P<level>\d{1,3}))?$'
+    examples:
+      - "set brightness to 70"
+      - "increase display brightness"
+      - "dim the monitor brightness"
+
+  system_screenshot:
+    description: "Capture a screenshot to the configured folder"
+    exact:
+      - "take a screenshot"
+      - "screenshot"
+      - "capture screen"
+    patterns:
+      - '^(?:take|capture|save) (?:a )?(?:screenshot|screen capture|screen shot)$'
+    examples:
+      - "take a screenshot"
+      - "capture a snapshot"
+
+  system_file_search:
+    description: "Search for files inside allowlisted local folders"
+    exact: []
+    patterns:
+      - '^(?:find|search for|locate) (?:the )?file (?P<query>.+)$'
+      - '^(?:find|search) files? (?:named|matching|called) (?P<query>.+)$'
+    examples:
+      - "find file report"
+      - "search files named budget"
+      - "locate file notes"
+
+  web_weather:
+    description: "Fetch local or requested weather forecast"
+    exact:
+      - "weather"
+      - "weather forecast"
+      - "current weather"
+      - "weather today"
+      - "weather tomorrow"
+    patterns:
+      - '^(?:what(?:\x27s| is) the )?(?:current )?weather(?: forecast)?(?: in (?P<location>.+?))?(?: (?P<day>today|tomorrow))?$'
+      - '^(?:what(?:\x27s| is) the )?(?P<day>today|tomorrow)(?:\x27s)? weather(?: in (?P<location>.+))?$'
+      - '^(?:will it rain|weather forecast) (?P<day>today|tomorrow)(?: in (?P<location>.+))?$'
+    examples:
+      - "what is the weather like today"
+      - "will it rain this afternoon"
+      - "temperature outside right now"
+      - "forecast for tomorrow morning"
+      - "weather in Hyderabad tomorrow"
+
+  web_wikipedia:
+    description: "Fetch a concise Wikipedia summary"
+    exact: []
+    patterns:
+      - '^(?:search |check )?wikipedia (?:for |about |summary of )?(?P<topic>.+)$'
+      - '^(?:who is|who was|summarize) (?P<topic>.+)$'
+    examples:
+      - "wikipedia summary of python"
+      - "who is Ada Lovelace"
+
+  web_news:
+    description: "Read headlines from configured RSS news feeds"
+    exact:
+      - "news"
+      - "news headlines"
+      - "latest news"
+      - "read the news"
+      - "top headlines"
+    patterns:
+      - '^(?:get|show|read|check|what are)(?: the)?(?: latest| top| today\x27s)? news(?: headlines)?(?: about (?P<topic>.+))?$'
+    examples:
+      - "read the latest news headlines"
+      - "top news today"
+      - "news headlines"
+
+  web_set_preference:
+    description: "Store owner default city in preferences"
+    exact: []
+    patterns:
+      - '^(?:set|change|update) my (?:default )?city to (?P<city>.+)$'
+    examples:
+      - "set my city to Hyderabad"
+      - "change my default city to Vijayawada"
+
+  web_get_preference:
+    description: "Read owner default city from preferences"
+    exact:
+      - "what is my default city"
+      - "what is my city"
+    patterns:
+      - '^what(?:\x27s| is) my (?:default )?(?P<pref_key>city)$'
+    examples:
+      - "what is my default city"
+
+  web_explain:
+    description: "Retrieve Wikipedia summary and DuckDuckGo results separately without synthesis"
+    exact: []
+    patterns:
+      - '^explain(?:ed)? (?!the (?:first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|last) (?:result|one|link|entry|item)$)(?!that$|it$)(?P<topic>.+)$'
+    examples:
+      - "explain retrieval augmented generation"
+      - "explain vector embeddings"
+
+  web_compare:
+    description: "Retrieve subjects independently side by side without ranking or recommendation"
+    exact: []
+    patterns:
+      - '^compare (?P<subject_a>.+?) (?:and|vs\.?|versus|with|to) (?P<subject_b>.+)$'
+      - '^(?:what is the )?difference between (?P<subject_a>.+?) and (?P<subject_b>.+)$'
+    examples:
+      - "compare Python and Rust"
+      - "what is the difference between SQLite and PostgreSQL"
+
+  web_research:
+    description: "Organize retrieved excerpts under headings by source and topic without synthesis"
+    exact: []
+    patterns:
+      - '^research (?P<topic>.+)$'
+      - '^gather (?:sources|information|research|excerpts) (?:on|about) (?P<topic>.+)$'
+    examples:
+      - "research retrieval augmented generation"
+      - "gather sources about SQLite FTS5"
+
+  web_fact_check:
+    description: "Source discovery listing titles, snippets, and URLs mentioning a claim"
+    exact: []
+    patterns:
+      - '^(?:fact[\s-]?check|check the claim|find sources (?:for|about|mentioning)) (?P<claim>.+)$'
+      - '^is it true that (?P<claim>.+)$'
+    examples:
+      - "fact check Python was released in 1991"
+      - "is it true that SQLite supports FTS5"
+
+  web_pros_cons:
+    description: "Retrieve only excerpts that explicitly discuss advantages and disadvantages"
+    exact: []
+    patterns:
+      - '^(?:what are |water |or )?(?:the )?(?:advantages?|advantageous) and (?:disadvantages?|disadvantageous) of (?P<topic>.+)$'
+      - '^(?:what are |water |or )?(?:the )?(?:pros and cons|benefits and drawbacks) of (?P<topic>.+)$'
+    examples:
+      - "what are the advantages and disadvantages of SQLite"
+      - "pros and cons of microservices"
+
+  web_search:
+    description: "Search public web snippets via DuckDuckGo without opening result URLs"
+    exact: []
+    patterns:
+      - '^(?:search(?: the web)? for|look up|define) (?P<query>.+)$'
+      - '^find (?:information|websites?|pages?|articles?|results?) (?:about|on|explaining|for) (?P<query>.+)$'
+      - '^what are the (?:advantages|benefits) of (?P<query>.+)$'
+      - '^what (?:is|are) (?!the (?:time|date|weather|battery)|my (?:default |home )?(?:city|currency)|on my )(?P<query>.+)$'
+    examples:
+      - "search for Python decorators"
+      - "look up python dataclasses"
+      - "find information about RAG"
+      - "find websites explaining vector databases"
+      - "what are the advantages of Python"
+
+  productivity_timer:
+    description: "Set a countdown timer"
+    exact: []
+    patterns:
+      - '^(?:set|start)(?: a)? timer for (?P<duration>.+)$'
+      - '^(?:set|start) (?:a )?(?P<duration>.+?) timer$'
+    examples:
+      - "my timers"
+      - "set a timer for ten minutes"
+      - "start a five minute countdown"
+
+  productivity_reminder:
+    description: "Schedule a timed voice reminder"
+    exact: []
+    patterns:
+      - '^remind me to (?P<text>.+?) in (?P<duration>.+)$'
+      - '^remind me in (?P<duration>.+?) to (?P<text>.+)$'
+      - '^(?:set|add) (?:a )?reminder (?:to )?(?P<text>.+?) in (?P<duration>.+)$'
+    examples:
+      - "my reminders"
+      - "remind me to take a break in ten minutes"
+      - "set a reminder to call mom in one hour"
+
+  productivity_note:
+    description: "Save a note to the local knowledge base"
+    exact: []
+    patterns:
+      - '^(?:take a note|note that|save note|write down|add a note|create a note)[:\s]+(?P<text>.+)$'
+    examples:
+      - "save a quick note for later"
+      - "write down a reminder in my notes"
+      - "add something to my scratchpad"
+
+  productivity_note_list:
+    description: "List recent saved notes"
+    exact:
+      - "list notes"
+      - "list my notes"
+      - "show my notes"
+      - "read my notes"
+    patterns:
+      - '^(?:list|show|read) (?:my |recent )?notes$'
+    examples:
+      - "my notes"
+      - "list my notes"
+      - "show recent notes"
+
+  productivity_todo_add:
+    description: "Add a task to the local to-do list"
+    exact: []
+    patterns:
+      - '^(?:add|put) (?P<task>.+?) to (?:my )?(?:to-?do|todo|task) list$'
+      - '^(?:add (?:a )?(?:to-?do|todo|task)|to-?do|todo)[:\s]+(?P<task>.+)$'
+    examples:
+      - "add buy milk to my todo list"
+      - "add task call dentist"
+
+  productivity_todo_list:
+    description: "List pending tasks on the local to-do list"
+    exact:
+      - "list todos"
+      - "list my todos"
+      - "show my todo list"
+      - "show my tasks"
+      - "what is on my todo list"
+    patterns:
+      - '^(?:list|show|read|check) (?:my )?(?:to-?dos|todos|to-?do list|todo list|tasks)$'
+    examples:
+      - "show my todo list"
+      - "list my tasks"
+
+  productivity_todo_done:
+    description: "Mark a task on the to-do list as completed"
+    exact: []
+    patterns:
+      - '^(?:complete|finish|mark done|check off) (?:to-?do|todo|task) (?P<target>.+)$'
+      - '^mark (?P<target>.+?) (?:as )?(?:done|completed?)$'
+    examples:
+      - "complete task 1"
+      - "mark buy milk as done"
+
+  media_play:
+    description: "Play or resume local audio/media"
+    exact:
+      - "play music"
+      - "resume music"
+      - "resume playback"
+    patterns:
+      - '^play (?P<query>.+)$'
+    examples:
+      - "play some relaxing music"
+      - "put on a song"
+      - "resume audio playback"
+
+  media_pause:
+    description: "Pause or stop current media playback"
+    exact:
+      - "pause"
+      - "pause music"
+      - "stop music"
+    patterns:
+      - '^(?:pause|stop)(?: the)?(?: music| audio| playback| media)?$'
+    examples:
+      - "pause the music"
+      - "stop playing audio"
+
+  knowledge_remember:
+    description: "Store a personal fact in long-term encrypted semantic memory"
+    exact: []
+    patterns:
+      - '^remember(?: that)? (?P<fact>.+)$'
+      - '^keep in mind(?: that)? (?P<fact>.+)$'
+    examples:
+      - "remember that my bike key is on the desk"
+      - "remember my doctor appointment is Friday"
+
+  knowledge_note_search:
+    description: "Recall saved notes and remembered facts matching a topic"
+    exact: []
+    patterns:
+      - '^what did i (?:note|write|save)(?: down)? (?:about|for) (?P<query>.+)$'
+    examples:
+      - "what did I note about python"
+      - "what did I write about deployment"
+
+  knowledge_list:
+    description: "List remembered personal facts and recent notes"
+    exact:
+      - "list what you remember"
+      - "what do you remember"
+      - "list remembered facts"
+    patterns:
+      - '^(?:list|show) (?:what you remember|my remembered facts|all facts)$'
+    examples:
+      - "list what you remember"
+      - "what facts do you remember"
+
+  knowledge_forget:
+    description: "Remove a remembered fact or note after high-confidence confirmation"
+    exact:
+      - "forget that"
+    patterns:
+      - '^(?:forget|forgot)(?: that)? (?P<target>.+)$'
+      - '^delete remembered fact (?P<target>.+)$'
+    examples:
+      - "forget that"
+      - "forget that my bike key is on the desk"
+
+  knowledge_index_documents:
+    description: "Index PDF, DOCX, TXT, and MD files from allowlisted folders"
+    exact:
+      - "index my documents folder"
+      - "index my documents"
+      - "index documents"
+    patterns:
+      - '^index (?:my )?(?P<folder>documents|desktop|downloads|files)(?: folder| directory)?$'
+    examples:
+      - "index my documents folder"
+      - "index local documents"
+
+  knowledge_query:
+    description: "Search notes, facts, tasks, web cache, and indexed documents"
+    exact:
+      - "search my notes"
+      - "search my knowledge base"
+    patterns:
+      - '^(?:search|find|check) my notes(?: for (?P<query>.+))?$'
+      - '^(?:what do |do )?you know about (?P<query>.+)$'
+      - '^(?:search|query) (?:my )?knowledge(?: base)?(?: for (?P<query>.+))?$'
+    examples:
+      - "what did i save in my notes"
+      - "what do you know about sqlite"
+      - "find my notes about docker"
+      - "recall what i wrote earlier"
+
+  security_lock:
+    description: "Lock the workstation"
+    exact:
+      - "lock screen"
+      - "lock computer"
+    patterns:
+      - '^lock(?: the| my)? (?:screen|computer|pc|workstation)$'
+    examples:
+      - "lock my desktop now"
+      - "secure the workstation"
+      - "lock the laptop"
