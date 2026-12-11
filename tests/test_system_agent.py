@@ -244,7 +244,8 @@ def test_system_agent_open_close_and_rejects_unlisted_app(tmp_path: Path) -> Non
 
     r_bad = agent.run({"app": "cmd && calc"}, _ctx("system_open_app", "open cmd && calc"))
     assert r_bad.success is False
-    assert "not on the allowlist" in r_bad.message
+    assert r_bad.message == "I couldn't find an app called cmd && calc."
+    assert "allowlist" not in r_bad.message.lower()
     assert len(state["opened"]) == 1
 
     r_close = agent.run({"app": "notepad"}, _ctx("system_close_app", "close notepad"))
@@ -331,3 +332,45 @@ def test_window_matches_app_handles_uwp_pwa_explorer_and_ide_guard() -> None:
     assert _window_matches_app("Swiby - Visual Studio Code", "Chrome_WidgetWin_1", "code.exe", vscode, None) is True
     assert _window_matches_app("Documents", "CabinetWClass", "explorer.exe", explorer, None) is True
     assert _window_matches_app("Program Manager", "Progman", "explorer.exe", explorer, None) is False
+
+
+def test_task_e_friendly_errors_placeholder_guard_debug_and_audit_log(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    from security.audit import AuditLogger, verify_audit_log
+
+    caplog.set_level(logging.DEBUG, logger="agents.system_agent")
+    audit = AuditLogger(tmp_path / "audit.jsonl")
+    agent, state = _make_agent(tmp_path)
+    assert "notepad" in agent.allowlist.apps
+    orch = Orchestrator([agent], gate=PermissionGate(audit_logger=audit), audit_logger=audit)
+    high = VerificationResult(verified=True, score=0.85, threshold=0.20, high_confidence=True)
+
+    # Empty / placeholder / pronoun app slots must never hit allowlist check.
+    for placeholder in ("", "that app", "the app", "it", "that"):
+        res_ph = agent.run({"app": placeholder}, _ctx("system_open_app", f"open {placeholder}"))
+        assert res_ph.success is False
+        assert res_ph.message == "Which app do you mean?"
+        assert "allowlist" not in res_ph.message.lower()
+
+    # Unknown app returns friendly message; technical detail stays in DEBUG log & audit record.
+    res_unknown = orch.dispatch(
+        "system_open_app",
+        {"app": "GhostApp"},
+        _ctx("system_open_app", "open GhostApp"),
+        high,
+    )
+    assert res_unknown is not None and res_unknown.success is False
+    assert res_unknown.message == "I couldn't find an app called GhostApp."
+    assert "allowlist" not in res_unknown.message.lower()
+    assert state["opened"] == []
+    assert any(
+        "not on allowlist" in rec.getMessage() and rec.levelno == logging.DEBUG
+        for rec in caplog.records
+    )
+
+    audit_text = audit.path.read_text(encoding="utf-8")
+    assert "not_on_allowlist" in audit_text
+    assert verify_audit_log(audit.path).valid is True

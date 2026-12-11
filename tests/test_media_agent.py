@@ -745,9 +745,9 @@ def test_bugs_1_to_5_single_call_merge_fillers_pronouns_play_choice_and_dryrun(t
         res_close_it = _handle_nlu("close it", corrector, router, kb, sess_app, orchestrator=orch, verification=_HIGH_VER, audit_logger=audit)
         assert "Closed notepad" in res_close_it.response_text and app_closes == ["notepad"]
 
-        # BUG 4: unresolved pronouns say "Which one do you mean?" instead of allowlist error.
-        assert "Which one do you mean?" in sys_agent.run({"app": "it"}, _ctx("system_open_app", "open it")).message
-        assert "Which one do you mean?" in sys_agent.run({"app": "that"}, _ctx("system_close_app", "close that")).message
+        # BUG 4 + Task B: unresolved pronouns say "Which app do you mean?" instead of allowlist error.
+        assert "Which app do you mean?" in sys_agent.run({"app": "it"}, _ctx("system_open_app", "open it")).message
+        assert "Which app do you mean?" in sys_agent.run({"app": "that"}, _ctx("system_close_app", "close that")).message
 
         # BUG 4: cold "play Jailer 2 theme" builds dynamic clarification from allowlist.yaml; no VK_MEDIA_PLAY_PAUSE!
         keys_before = len(state["keys"])

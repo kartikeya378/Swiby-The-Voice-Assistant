@@ -146,6 +146,368 @@ class IntentMatch:
     matched_by: str = "rule"
     needs_clarification: bool = False
     suggested_phrase: str | None = None
+    missing_slot_prompt: str | None = None
+
+
+_OPEN_ON_SERVICE_RE = re.compile(
+    r"^(?P<before>.+?)\s+(?:on|in)\s+(?P<svc>youtube music|youtube|spotify)$",
+    flags=re.IGNORECASE,
+)
+_TIMER_EXTRACT_RE = re.compile(
+    r"\b(?P<num>\d+(?:\.\d+)?|(?:twenty|thirty|forty|fifty|sixty)[\s-]+(?:one|two|three|four|five|six|seven|eight|nine)|"
+    r"a|an|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|"
+    r"nineteen|twenty|thirty|forty|fifty|sixty)\s*(?P<unit>hours?|hrs?|minutes?|mins?|seconds?|secs?)\b",
+    flags=re.IGNORECASE,
+)
+_GENERIC_APP_PLACEHOLDERS = frozenset(
+    {"", "it", "that", "this", "one", "app", "that app", "this app", "the app"}
+)
+_STATIC_CLARIFY_LABELS: dict[str, str] = {
+    "system_exit": "exit Swiby",
+    "system_time": "tell you the time",
+    "system_status": "check system status",
+    "system_screenshot": "take a screenshot",
+    "system_undo": "undo the last action",
+    "media_pause": "pause playback",
+    "media_next": "skip to the next track",
+    "media_previous": "go to the previous track",
+    "media_volume": "adjust media volume",
+    "media_play": "resume playback",
+    "web_weather": "check the weather",
+    "web_news": "read the latest news",
+    "knowledge_list": "list what I remember",
+    "productivity_note_list": "list your notes",
+    "productivity_todo_list": "show your to-do list",
+    "routine_list": "list routines",
+    "security_lock": "lock the screen",
+}
+
+
+def _extract_service_and_query(norm: str, intent: str) -> tuple[str, str, str]:
+    """Extract (service_key, service_label, cleaned_query) from ONLY user words."""
+    if "youtube_music" in intent or "youtube music" in norm.lower():
+        svc_key, svc_label = "youtube_music", "YouTube Music"
+    elif "spotify" in intent or "spotify" in norm.lower():
+        svc_key, svc_label = "spotify", "Spotify"
+    else:
+        svc_key, svc_label = "youtube", "YouTube"
+
+    cleaned = re.sub(r"\s+", " ", norm.strip())
+    # Strip leading service name + optional connector ("YouTube music and ...")
+    cleaned = re.sub(
+        r"^(?:youtube\s+music|youtube|spotify)\s*(?:,\s*)?(?:and|then)?\s*",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Strip action verbs
+    cleaned = re.sub(
+        r"^(?:search(?:\s+for)?|find|look\s+up|play|put\s+on|open|show)(?:\s+for)?\b\s*",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Strip trailing service destination
+    cleaned = re.sub(
+        r"\s+(?:on|in)\s+(?:youtube\s+music|youtube|spotify)\s*$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return svc_key, svc_label, cleaned.strip(" ,.")
+
+
+def _build_safe_clarification(
+    intent: str,
+    user_text: str,
+) -> tuple[str | None, dict[str, Any], str | None]:
+    """Build (suggested_phrase, extracted_params, missing_slot_prompt) strictly from user words.
+
+    Never echoes hardcoded YAML example slot values. Returns missing_slot_prompt when a
+    mandatory parameter (such as app name, search query, or timer duration) is absent.
+    """
+    norm = re.sub(r"\s+", " ", user_text.strip())
+
+    if intent == "productivity_timer":
+        m_dur = _TIMER_EXTRACT_RE.search(norm)
+        if m_dur:
+            dur = f"{m_dur.group('num')} {m_dur.group('unit')}"
+            return f"set a timer for {dur}", {"duration": dur}, None
+        return None, {}, "For how long should I set the timer?"
+
+    if intent == "productivity_reminder":
+        m_rem = re.search(
+            r"(?:remind me|reminder)(?: to)?\s+(?P<text>.+?)\s+in\s+(?P<dur>.+)$",
+            norm,
+            flags=re.IGNORECASE,
+        )
+        if m_rem:
+            txt = m_rem.group("text").strip(" ,.")
+            dur = m_rem.group("dur").strip(" ,.")
+            if txt and dur:
+                return f"remind you to {txt} in {dur}", {"text": txt, "duration": dur}, None
+        return None, {}, "What should I remind you about and when?"
+
+    if intent in {
+        "media_search_youtube_music",
+        "media_search_youtube",
+        "media_search_spotify",
+        "media_play_youtube_music",
+        "media_play_youtube",
+        "media_play_spotify",
+    }:
+        svc_key, svc_label, query = _extract_service_and_query(norm, intent)
+        if not query or query.lower() in {"youtube", "youtube music", "spotify", "it", "that", "something"}:
+            return None, {"service": svc_key}, f"What should I search for on {svc_label}?"
+        verb = "play" if intent.startswith("media_play_") else "search for"
+        return f"{verb} {query} on {svc_label}", {"query": query, "service": svc_key}, None
+
+    if intent == "media_play":
+        m_play = re.match(r"^(?:play|put on)\s+(?P<q>.+)$", norm, flags=re.IGNORECASE)
+        if m_play:
+            q = m_play.group("q").strip(" ,.")
+            if q.lower() in {"music", "audio", "playback", "media"}:
+                return "resume playback", {}, None
+            if q.lower() in {"a song", "the song", "something", "it", "that"}:
+                return None, {}, "Which song or artist?"
+            if q:
+                return f"play {q}", {"query": q}, None
+        return "resume playback", {}, None
+
+    if intent == "media_close":
+        low = norm.lower()
+        if "youtube music" in low:
+            return "close the YouTube Music window", {"service": "youtube_music"}, None
+        if "youtube" in low:
+            return "close the YouTube window", {"service": "youtube"}, None
+        return "close the media window", {}, None
+
+    if intent in {"system_open_app", "system_close_app"}:
+        verb = "open" if intent == "system_open_app" else "close"
+        m_app = re.match(
+            r"^(?:open|launch|start|close|quit)\s+(?P<app>.+)$",
+            norm,
+            flags=re.IGNORECASE,
+        )
+        candidate_app = m_app.group("app").strip(" ,.") if m_app else ""
+        if not candidate_app or candidate_app.lower() in _GENERIC_APP_PLACEHOLDERS:
+            return None, {}, "Which app do you mean?"
+        return f"{verb} {candidate_app}", {"app": candidate_app}, None
+
+    if intent == "system_file_search":
+        q = re.sub(
+            r"^(?:find|search(?: for)?|locate)(?:\s+the)?(?:\s+files?(?:\s+(?:named|matching|called))?)?\s*",
+            "",
+            norm,
+            flags=re.IGNORECASE,
+        ).strip(" .?")
+        if not q:
+            return None, {}, "What file should I search for?"
+        return f"find file {q}", {"query": q}, None
+
+    if intent == "web_weather":
+        params: dict[str, Any] = {}
+        day = "tomorrow" if "tomorrow" in norm.lower() else ("today" if "today" in norm.lower() else "")
+        if day:
+            params["day"] = day
+        m_city = re.search(r"\b(?:in|for|at)\s+(?P<loc>[A-Za-z][A-Za-z\s'-]{1,40})$", norm, flags=re.IGNORECASE)
+        if m_city:
+            loc = re.sub(r"\b(?:today|tomorrow)\b", "", m_city.group("loc"), flags=re.IGNORECASE).strip()
+            if loc:
+                params["location"] = loc
+                suffix = f" {day}" if day else ""
+                return f"check the weather in {loc}{suffix}", params, None
+        suffix = f" {day}" if day else ""
+        return f"check the weather{suffix}", params, None
+
+    if intent in {"web_search", "web_wikipedia"}:
+        q = re.sub(
+            r"^(?:wikipedia(?:\s+summary(?:\s+of)?)?|who\s+is|what\s+is|search(?:\s+for)?|look\s+up|find)\s*",
+            "",
+            norm,
+            flags=re.IGNORECASE,
+        ).strip(" ?.")
+        if not q:
+            return None, {}, "What would you like me to look up?"
+        param_key = "topic" if intent == "web_wikipedia" else "query"
+        prefix = "look up" if intent == "web_wikipedia" else "search for"
+        return f"{prefix} {q}", {param_key: q}, None
+
+    if intent in {"web_explain", "web_research", "web_pros_cons", "web_fact_check"}:
+        cleaned_topic = re.sub(
+            r"^(?:explain(?:ed)?|research|gather\s+(?:sources|information|research|excerpts)\s+(?:on|about)|"
+            r"fact[\s-]?check|check\s+the\s+claim|pros\s+and\s+cons\s+of|advantages\s+and\s+disadvantages\s+of)\s*",
+            "",
+            norm,
+            flags=re.IGNORECASE,
+        ).strip(" ?.")
+        if not cleaned_topic:
+            return None, {}, "What topic would you like me to check?"
+        param_key = "claim" if intent == "web_fact_check" else "topic"
+        verb_label = intent.replace("web_", "").replace("_", " ")
+        return f"{verb_label} {cleaned_topic}", {param_key: cleaned_topic}, None
+
+    if intent == "web_compare":
+        m_cmp = re.match(
+            r"^(?:compare|difference between)\s+(?P<a>.+?)\s+(?:and|vs\.?|versus|with|to)\s+(?P<b>.+)$",
+            norm,
+            flags=re.IGNORECASE,
+        )
+        if m_cmp:
+            a = m_cmp.group("a").strip(" ?.")
+            b = m_cmp.group("b").strip(" ?.")
+            if a and b:
+                return f"compare {a} and {b}", {"subject_a": a, "subject_b": b}, None
+        return None, {}, "Which two subjects should I compare?"
+
+    if intent == "web_set_preference":
+        m_city = re.search(r"\bcity(?:\s+to)?\s+(?P<city>[A-Za-z][A-Za-z\s'-]{1,40})$", norm, flags=re.IGNORECASE)
+        if m_city:
+            city = m_city.group("city").strip()
+            return f"set your default city to {city}", {"city": city}, None
+        return None, {}, "Which city should I set as your default?"
+
+    if intent == "productivity_note":
+        txt = re.sub(
+            r"^(?:take a note|note that|save note|write down|add a note|create a note)[:,\s]*",
+            "",
+            norm,
+            flags=re.IGNORECASE,
+        ).strip()
+        if not txt:
+            return None, {}, "What should I write in the note?"
+        return f"take a note: {txt}", {"text": txt}, None
+
+    if intent == "productivity_todo_add":
+        txt = re.sub(
+            r"^(?:add|put)\s+(.+?)(?:\s+to (?:my )?(?:todo|to-do) list)?$",
+            r"\1",
+            norm,
+            flags=re.IGNORECASE,
+        ).strip()
+        if not txt or txt.lower() in {"todo", "to-do", "task", "something"}:
+            return None, {}, "What task should I add?"
+        return f"add {txt} to your to-do list", {"task": txt}, None
+
+    if intent == "productivity_todo_done":
+        txt = re.sub(
+            r"^(?:complete|finish|mark done|check off|mark)\s+(?:task\s+|todo\s+)?",
+            "",
+            norm,
+            flags=re.IGNORECASE,
+        )
+        txt = re.sub(r"\s+(?:as\s+)?(?:done|completed?)$", "", txt, flags=re.IGNORECASE).strip(" .")
+        if not txt:
+            return None, {}, "Which task should I mark as done?"
+        return f"mark {txt} as done", {"target": txt}, None
+
+    if intent == "knowledge_remember":
+        fact = re.sub(
+            r"^(?:remember(?:\s+that)?|keep\s+in\s+mind(?:\s+that)?)\s*",
+            "",
+            norm,
+            flags=re.IGNORECASE,
+        ).strip(" .")
+        if not fact:
+            return None, {}, "What should I remember?"
+        return f"remember {fact}", {"fact": fact}, None
+
+    if intent in {"knowledge_note_search", "knowledge_query"}:
+        q = re.sub(
+            r"^(?:what did i (?:note|write|save)(?:\s+down)?\s+(?:about|for)|"
+            r"(?:what do |do )?you know about|"
+            r"(?:search|find|check|query)\s+(?:my\s+)?(?:notes|knowledge(?:\s+base)?)(?:\s+(?:for|about))?)\s*",
+            "",
+            norm,
+            flags=re.IGNORECASE,
+        ).strip(" ?.")
+        if not q:
+            return None, {}, "What topic should I search your notes for?"
+        return f"search your notes for {q}", {"query": q}, None
+
+    if intent == "knowledge_forget":
+        if norm.lower().strip() == "forget that":
+            return "forget that", {}, None
+        target = re.sub(
+            r"^(?:forget|forgot|delete remembered fact)(?:\s+that)?\s*",
+            "",
+            norm,
+            flags=re.IGNORECASE,
+        ).strip(" .")
+        if not target:
+            return None, {}, "What should I forget?"
+        return f"forget {target}", {"target": target}, None
+
+    if intent == "media_volume":
+        m_lvl = re.search(r"\b(\d{1,3})\b", norm)
+        if m_lvl:
+            lvl = m_lvl.group(1)
+            return f"set media volume to {lvl}", {"level": lvl}, None
+        if "down" in norm.lower() or "lower" in norm.lower() or "decrease" in norm.lower():
+            return "turn media volume down", {"direction": "down"}, None
+        if "up" in norm.lower() or "raise" in norm.lower() or "increase" in norm.lower():
+            return "turn media volume up", {"direction": "up"}, None
+        if "mute" in norm.lower():
+            act = "unmute" if "unmute" in norm.lower() else "mute"
+            return f"{act} media", {"action": act}, None
+        return "adjust media volume", {}, None
+
+    if intent == "system_volume":
+        m_lvl = re.search(r"\b(\d{1,3})\b", norm)
+        if m_lvl:
+            lvl = m_lvl.group(1)
+            return f"set volume to {lvl}", {"level": lvl}, None
+        if "down" in norm.lower() or "lower" in norm.lower() or "decrease" in norm.lower():
+            return "turn volume down", {"direction": "down"}, None
+        if "up" in norm.lower() or "raise" in norm.lower() or "increase" in norm.lower():
+            return "turn volume up", {"direction": "up"}, None
+        if "mute" in norm.lower():
+            act = "unmute" if "unmute" in norm.lower() else "mute"
+            return f"{act} the volume", {"action": act}, None
+        return "adjust the volume", {}, None
+
+    if intent == "system_brightness":
+        m_lvl = re.search(r"\b(\d{1,3})\b", norm)
+        if m_lvl:
+            lvl = m_lvl.group(1)
+            return f"set brightness to {lvl}", {"level": lvl}, None
+        if any(w in norm.lower() for w in ("down", "lower", "decrease", "dim")):
+            return "turn brightness down", {"direction": "down"}, None
+        if any(w in norm.lower() for w in ("up", "raise", "increase")):
+            return "turn brightness up", {"direction": "up"}, None
+        return "adjust screen brightness", {}, None
+
+    if intent == "knowledge_index_documents":
+        for folder in ("documents", "desktop", "downloads", "files"):
+            if folder in norm.lower():
+                return f"index your {folder} folder", {"folder": folder}, None
+        return "index your documents folder", {"folder": "documents"}, None
+
+    if intent == "routine_run":
+        m_rt = re.search(
+            r"(?:run|start|activate|enable)\s+(?:the\s+)?(?P<routine>.+?)(?:\s+routine)?$",
+            norm,
+            flags=re.IGNORECASE,
+        )
+        if m_rt and m_rt.group("routine").strip():
+            r_name = m_rt.group("routine").strip()
+            return f"run the {r_name} routine", {"routine": r_name}, None
+        return None, {}, "Which routine should I run?"
+
+    if intent == "plan_dry_run":
+        m_dr = re.search(r"(?:dry run|if i said)\s+(?P<cmd>.+)$", norm, flags=re.IGNORECASE)
+        if m_dr and m_dr.group("cmd").strip():
+            cmd = m_dr.group("cmd").strip()
+            return f"dry run {cmd}", {"command": cmd}, None
+        return None, {}, "What command would you like me to preview?"
+
+    if intent in _STATIC_CLARIFY_LABELS:
+        return _STATIC_CLARIFY_LABELS[intent], {}, None
+
+    # Fallback: human-readable intent label without exposing unrelated YAML examples.
+    readable = intent.replace("_", " ").strip()
+    return readable, {}, None
 
 
 @dataclass(frozen=True)
@@ -254,6 +616,7 @@ class IntentRouter:
         exit_phrases: Iterable[str] = _DEFAULT_EXIT_PHRASES,
         wake_variants: Iterable[str] = _DEFAULT_WAKE_SUFFIXES,
         filler_words: Iterable[str] = DEFAULT_FILLER_WORDS,
+        known_apps: Iterable[str] = (),
         encoder: SentenceEncoderBackend | None = None,
         model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
         cache_dir: Path | None = None,
@@ -275,6 +638,29 @@ class IntentRouter:
         self._filler_words = tuple(
             str(w).strip().lower() for w in filler_words if str(w).strip()
         )
+        self._known_apps: set[str] = {
+            str(a).strip().lower() for a in known_apps if str(a).strip()
+        }
+        if intents_path is not None:
+            allowlist_candidate = intents_path.resolve().parent / "allowlist.yaml"
+            if allowlist_candidate.is_file():
+                try:
+                    with allowlist_candidate.open("r", encoding="utf-8") as ah:
+                        al_raw = yaml.safe_load(ah) or {}
+                    apps_map = al_raw.get("apps") if isinstance(al_raw, dict) else None
+                    if isinstance(apps_map, dict):
+                        for app_key, spec in apps_map.items():
+                            k_clean = str(app_key).strip().lower()
+                            if k_clean:
+                                self._known_apps.add(k_clean)
+                            if isinstance(spec, dict):
+                                for alias in spec.get("aliases") or ():
+                                    a_clean = str(alias).strip().lower()
+                                    if a_clean:
+                                        self._known_apps.add(a_clean)
+                except Exception:
+                    pass
+        self._known_apps.update({"youtube", "youtube music", "spotify", "pycharm"})
         self._encoder: SentenceEncoderBackend | None = encoder
         self._model_name = model_name
         self._cache_dir = cache_dir
@@ -330,6 +716,13 @@ class IntentRouter:
 
         if self._enable_semantic and self._examples and self._eager_semantic:
             self._build_example_embeddings()
+
+    def set_known_apps(self, app_aliases: Iterable[str]) -> None:
+        """Register allowlisted desktop app names/aliases for narrow open-app routing."""
+        for alias in app_aliases:
+            clean = str(alias).strip().lower()
+            if clean:
+                self._known_apps.add(clean)
 
     def warmup_semantic(self) -> None:
         """Lazily load MiniLM and precompute intent example embeddings."""
@@ -439,6 +832,15 @@ class IntentRouter:
                     params = {
                         k: v.strip() for k, v in regex_hit.groupdict().items() if v is not None
                     }
+                    if rule.intent == "system_open_app":
+                        app_cand = params.get("app", "").strip()
+                        on_svc = _OPEN_ON_SERVICE_RE.match(app_cand)
+                        if on_svc:
+                            before_on = on_svc.group("before").strip().lower()
+                            # Condition 2: narrow exclusion — skip system_open_app only when
+                            # the phrase before "on" is NOT a known allowlisted app.
+                            if before_on not in self._known_apps:
+                                continue
                     return IntentMatch(
                         intent=rule.intent,
                         params=params,
@@ -536,23 +938,49 @@ class IntentRouter:
                 cand_norm = _normalize_for_match(candidate)
                 rf_sys = self._best_rapidfuzz(cand_norm.lower(), include_web=False)
                 if rf_sys is not None and rf_sys[2] >= self._rapidfuzz_threshold:
+                    safe_phrase, extracted_params, missing_prompt = _build_safe_clarification(
+                        rf_sys[0], cand_norm
+                    )
+                    if missing_prompt:
+                        return IntentMatch(
+                            intent=rf_sys[0],
+                            params=extracted_params,
+                            confidence=rf_sys[2],
+                            matched_by="rapidfuzz",
+                            needs_clarification=True,
+                            suggested_phrase=None,
+                            missing_slot_prompt=missing_prompt,
+                        )
                     return IntentMatch(
                         intent=rf_sys[0],
-                        params={},
+                        params=extracted_params,
                         confidence=rf_sys[2],
                         matched_by="rapidfuzz",
-                        suggested_phrase=rf_sys[1],
+                        suggested_phrase=safe_phrase,
                     )
             for candidate in (subject, norm):
                 cand_norm = _normalize_for_match(candidate)
                 sem_sys = self._best_semantic(cand_norm, include_web=False)
                 if sem_sys is not None and sem_sys[2] >= self._semantic_threshold:
+                    safe_phrase, extracted_params, missing_prompt = _build_safe_clarification(
+                        sem_sys[0], cand_norm
+                    )
+                    if missing_prompt:
+                        return IntentMatch(
+                            intent=sem_sys[0],
+                            params=extracted_params,
+                            confidence=sem_sys[2],
+                            matched_by="minilm",
+                            needs_clarification=True,
+                            suggested_phrase=None,
+                            missing_slot_prompt=missing_prompt,
+                        )
                     return IntentMatch(
                         intent=sem_sys[0],
-                        params={},
+                        params=extracted_params,
                         confidence=sem_sys[2],
                         matched_by="minilm",
-                        suggested_phrase=sem_sys[1],
+                        suggested_phrase=safe_phrase,
                     )
             return IntentMatch(
                 intent="web_search",
@@ -577,12 +1005,23 @@ class IntentRouter:
             and rf_sys[2] >= self._rapidfuzz_threshold
             and not (is_question and rf_sys[0] in _NO_QUESTION_AUTO_INTENTS)
         ):
+            safe_phrase, extracted_params, missing_prompt = _build_safe_clarification(rf_sys[0], norm)
+            if missing_prompt:
+                return IntentMatch(
+                    intent=rf_sys[0],
+                    params=extracted_params,
+                    confidence=rf_sys[2],
+                    matched_by="rapidfuzz",
+                    needs_clarification=True,
+                    suggested_phrase=None,
+                    missing_slot_prompt=missing_prompt,
+                )
             return IntentMatch(
                 intent=rf_sys[0],
-                params={},
+                params=extracted_params,
                 confidence=rf_sys[2],
                 matched_by="rapidfuzz",
-                suggested_phrase=rf_sys[1],
+                suggested_phrase=safe_phrase,
             )
         rf_best = self._best_rapidfuzz(norm_lower, include_web=True)
         if (
@@ -590,12 +1029,23 @@ class IntentRouter:
             and rf_best[2] >= self._rapidfuzz_threshold
             and not (is_question and rf_best[0] in _NO_QUESTION_AUTO_INTENTS)
         ):
+            safe_phrase, extracted_params, missing_prompt = _build_safe_clarification(rf_best[0], norm)
+            if missing_prompt:
+                return IntentMatch(
+                    intent=rf_best[0],
+                    params=extracted_params,
+                    confidence=rf_best[2],
+                    matched_by="rapidfuzz",
+                    needs_clarification=True,
+                    suggested_phrase=None,
+                    missing_slot_prompt=missing_prompt,
+                )
             return IntentMatch(
                 intent=rf_best[0],
-                params={},
+                params=extracted_params,
                 confidence=rf_best[2],
                 matched_by="rapidfuzz",
-                suggested_phrase=rf_best[1],
+                suggested_phrase=safe_phrase,
             )
 
         # Tier 3: MiniLM embedding similarity (non-web priority over web)
@@ -605,12 +1055,23 @@ class IntentRouter:
             and sem_sys[2] >= self._semantic_threshold
             and not (is_question and sem_sys[0] in _NO_QUESTION_AUTO_INTENTS)
         ):
+            safe_phrase, extracted_params, missing_prompt = _build_safe_clarification(sem_sys[0], norm)
+            if missing_prompt:
+                return IntentMatch(
+                    intent=sem_sys[0],
+                    params=extracted_params,
+                    confidence=sem_sys[2],
+                    matched_by="minilm",
+                    needs_clarification=True,
+                    suggested_phrase=None,
+                    missing_slot_prompt=missing_prompt,
+                )
             return IntentMatch(
                 intent=sem_sys[0],
-                params={},
+                params=extracted_params,
                 confidence=sem_sys[2],
                 matched_by="minilm",
-                suggested_phrase=sem_sys[1],
+                suggested_phrase=safe_phrase,
             )
         sem_best = self._best_semantic(norm, include_web=True)
         if (
@@ -618,15 +1079,26 @@ class IntentRouter:
             and sem_best[2] >= self._semantic_threshold
             and not (is_question and sem_best[0] in _NO_QUESTION_AUTO_INTENTS)
         ):
+            safe_phrase, extracted_params, missing_prompt = _build_safe_clarification(sem_best[0], norm)
+            if missing_prompt:
+                return IntentMatch(
+                    intent=sem_best[0],
+                    params=extracted_params,
+                    confidence=sem_best[2],
+                    matched_by="minilm",
+                    needs_clarification=True,
+                    suggested_phrase=None,
+                    missing_slot_prompt=missing_prompt,
+                )
             return IntentMatch(
                 intent=sem_best[0],
-                params={},
+                params=extracted_params,
                 confidence=sem_best[2],
                 matched_by="minilm",
-                suggested_phrase=sem_best[1],
+                suggested_phrase=safe_phrase,
             )
 
-        # Low-confidence clarification ("Did you mean X?") preferring non-web intents.
+        # Low-confidence clarification ("Did you mean X?") built solely from user's extracted slots.
         clarify_candidates: list[tuple[str, str, float, str]] = []
         for cand, method, thresh in (
             (sem_sys, "minilm", self._low_confidence_threshold),
@@ -644,16 +1116,18 @@ class IntentRouter:
         if clarify_candidates:
             non_web = [c for c in clarify_candidates if not _is_web_intent(c[0])]
             pool = non_web if non_web else clarify_candidates
-            best_intent, best_phrase, best_score, best_method = max(
+            best_intent, _best_example, best_score, best_method = max(
                 pool, key=lambda item: item[2]
             )
+            safe_phrase, extracted_params, missing_prompt = _build_safe_clarification(best_intent, norm)
             return IntentMatch(
                 intent=best_intent,
-                params={},
+                params=extracted_params,
                 confidence=best_score,
                 matched_by=best_method,
                 needs_clarification=True,
-                suggested_phrase=best_phrase,
+                suggested_phrase=safe_phrase,
+                missing_slot_prompt=missing_prompt,
             )
 
         return None

@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 import sounddevice as sd
@@ -63,6 +63,36 @@ _CLARIFY_OVERRIDE_RE = re.compile(
     r"^\s*(?:no[,.\s]+)?(?:i mean|i meant|actually)[,:\s]+(.+?)\s*[.!?]*\s*$",
     flags=re.IGNORECASE,
 )
+PENDING_SLOT_TTL_SECONDS = 30.0
+_FIRST_CHOICE_WORDS = frozenset({"the first one", "first one", "first", "1st", "one", "1"})
+_SECOND_CHOICE_WORDS = frozenset({"the second one", "second one", "second", "2nd", "two", "2"})
+
+
+@dataclass(frozen=True)
+class PendingTwoAppChoice:
+    """Ambiguous two-app prompt holding choices with a 30s expiration."""
+
+    apps: tuple[tuple[str, str], ...]
+    expires_at: float
+
+
+@dataclass(frozen=True)
+class PendingPartialSearch:
+    """Pending search query slot after opening the longest-prefix app."""
+
+    app_key: str
+    display_name: str
+    service: str | None
+    expires_at: float
+
+
+@dataclass(frozen=True)
+class PendingMissingSlot:
+    """Pending clarification waiting for a missing required parameter."""
+
+    match: IntentMatch
+    raw_transcript: str
+    expires_at: float
 
 
 @dataclass
@@ -73,6 +103,9 @@ class SessionState:
     followup_until: float | None = None
     pending_clarification: IntentMatch | None = None
     pending_raw_transcript: str | None = None
+    pending_missing_slot: PendingMissingSlot | None = None
+    pending_two_app_choice: PendingTwoAppChoice | None = None
+    pending_partial_search: PendingPartialSearch | None = None
     context_memory: ContextMemory = field(default_factory=ContextMemory)
     undo_stack: UndoStack = field(default_factory=UndoStack)
     pending_plan: PendingPlanContinuation | None = None
@@ -87,6 +120,7 @@ class NluOutcome:
     handled: bool
     should_exit: bool = False
     intent: str = "unmatched"
+    succeeded: bool = True
 
 
 def _default_verification(verification: VerificationResult | None) -> VerificationResult:
@@ -281,12 +315,18 @@ def _execute_intent(
                 response_text=agent_result.message,
                 handled=True,
                 intent=match.intent,
+                succeeded=bool(agent_result.success),
             )
 
     if gate is not None and verification is not None:
         decision = active_gate.authorize(match.intent, "low", verification)
         if not decision.allowed:
-            return NluOutcome(response_text=decision.reason, handled=True, intent=match.intent)
+            return NluOutcome(
+                response_text=decision.reason,
+                handled=True,
+                intent=match.intent,
+                succeeded=False,
+            )
 
     msg = f"Matched intent {match.intent} ({match.confidence:.0%})."
     state.context_memory.record_turn(
@@ -302,6 +342,161 @@ def _execute_intent(
         handled=True,
         intent=match.intent,
     )
+
+
+def _service_for_app_key(app_key: str) -> str | None:
+    low = re.sub(r"\s+", " ", app_key.strip().lower())
+    if low == "youtube music":
+        return "youtube_music"
+    if low == "youtube":
+        return "youtube"
+    if low == "spotify":
+        return "spotify"
+    return None
+
+
+def _fill_missing_slot(pending: IntentMatch, reply_text: str) -> IntentMatch:
+    """Populate a missing parameter slot from the user's follow-up reply."""
+    answer = reply_text.strip(" .,!?")
+    params = dict(pending.params)
+    intent = pending.intent
+
+    if intent == "productivity_timer":
+        params["duration"] = answer
+    elif intent in {"system_open_app", "system_close_app"}:
+        params["app"] = answer
+    elif intent == "productivity_note":
+        params["text"] = answer
+    elif intent == "productivity_todo_add":
+        params["task"] = answer
+    elif intent in {"productivity_todo_done", "knowledge_forget"}:
+        params["target"] = answer
+    elif intent == "knowledge_remember":
+        params["fact"] = answer
+    elif intent == "web_set_preference":
+        params["city"] = answer
+    elif intent in {"web_wikipedia", "web_explain", "web_research", "web_pros_cons"}:
+        params["topic"] = answer
+    elif intent == "web_fact_check":
+        params["claim"] = answer
+    elif intent == "routine_run":
+        params["routine"] = answer
+    elif intent == "plan_dry_run":
+        params["command"] = answer
+    elif intent == "productivity_reminder":
+        m_rem = re.match(r"^(?P<text>.+?)\s+in\s+(?P<dur>.+)$", answer, flags=re.IGNORECASE)
+        if m_rem:
+            params["text"] = m_rem.group("text").strip()
+            params["duration"] = m_rem.group("dur").strip()
+        else:
+            params["text"] = answer
+    else:
+        params["query"] = answer
+
+    return IntentMatch(
+        intent=intent,
+        params=params,
+        confidence=1.0,
+        matched_by="clarification",
+    )
+
+
+def _resolve_two_app_answer(
+    answer_clean: str,
+    pairs: tuple[tuple[str, str], ...],
+    system_agent: SystemAgent | None,
+) -> str | None:
+    if answer_clean in _FIRST_CHOICE_WORDS and len(pairs) >= 1:
+        return pairs[0][0]
+    if answer_clean in _SECOND_CHOICE_WORDS and len(pairs) >= 2:
+        return pairs[1][0]
+    valid_keys = {k for k, _ in pairs}
+    for key, display in pairs:
+        if answer_clean in {key.lower(), display.lower()}:
+            return key
+    if system_agent is not None:
+        resolved = system_agent.resolve_exact_app(answer_clean)
+        if resolved is not None and resolved.key in valid_keys:
+            return resolved.key
+    return None
+
+
+def _maybe_handle_open_app_edge(
+    raw_app: str,
+    match: IntentMatch,
+    corrector: VocabularyCorrector,
+    state: SessionState,
+    *,
+    gate: PermissionGate | None,
+    verification: VerificationResult | None,
+    orchestrator: Orchestrator | None,
+    raw_transcript: str,
+    normalized_transcript: str,
+    planner: Planner | None,
+    routine_manager: RoutineManager | None,
+    audit_logger: AuditLogger | None,
+) -> NluOutcome | None:
+    """Handle ambiguous two-app targets (ask & open nothing) and partial-prefix open."""
+    if orchestrator is None:
+        return None
+    system_agent = orchestrator.find_agent("system_open_app")
+    if not isinstance(system_agent, SystemAgent):
+        return None
+    if system_agent.resolve_exact_app(raw_app) is not None:
+        return None
+
+    multi = system_agent.find_multiple_apps(raw_app)
+    if len(multi) >= 2:
+        pairs = tuple((a.key, system_agent.format_app_display_name(a)) for a in multi[:2])
+        state.pending_two_app_choice = PendingTwoAppChoice(
+            apps=pairs,
+            expires_at=time.monotonic() + PENDING_SLOT_TTL_SECONDS,
+        )
+        return NluOutcome(
+            response_text=f"Did you mean {pairs[0][1]} or {pairs[1][1]}?",
+            handled=True,
+            intent="system_open_app_choice",
+        )
+
+    partial = system_agent.match_longest_alias_prefix(raw_app)
+    if partial is not None:
+        matched_app, remainder = partial
+        display_name = system_agent.format_app_display_name(matched_app)
+        open_outcome = _execute_intent(
+            IntentMatch(
+                intent="system_open_app",
+                params={"app": matched_app.key},
+                confidence=match.confidence,
+                matched_by=match.matched_by,
+            ),
+            corrector,
+            state,
+            gate=gate,
+            verification=verification,
+            orchestrator=orchestrator,
+            raw_transcript=raw_transcript,
+            normalized_transcript=normalized_transcript,
+            planner=planner,
+            routine_manager=routine_manager,
+            audit_logger=audit_logger,
+        )
+        if not open_outcome.succeeded:
+            return open_outcome
+        state.pending_partial_search = PendingPartialSearch(
+            app_key=matched_app.key,
+            display_name=display_name,
+            service=_service_for_app_key(matched_app.key),
+            expires_at=time.monotonic() + PENDING_SLOT_TTL_SECONDS,
+        )
+        return NluOutcome(
+            response_text=(
+                f"I opened {display_name} but didn't understand '{remainder}'. "
+                "What should I search for?"
+            ),
+            handled=True,
+            intent="system_open_app",
+        )
+    return None
 
 
 def _handle_nlu(
@@ -329,6 +524,141 @@ def _handle_nlu(
     if resolved_followup != normalized:
         print(f"[Swiby] Resolved follow-up: {resolved_followup}")
         normalized = resolved_followup
+
+    now_mono = time.monotonic()
+    if state.pending_two_app_choice is not None and now_mono > state.pending_two_app_choice.expires_at:
+        state.pending_two_app_choice = None
+    if state.pending_partial_search is not None and now_mono > state.pending_partial_search.expires_at:
+        state.pending_partial_search = None
+    if state.pending_missing_slot is not None and now_mono > state.pending_missing_slot.expires_at:
+        state.pending_missing_slot = None
+
+    # Pending two-app choice ("Did you mean PyCharm or YouTube?") expires after ~30 s.
+    if state.pending_two_app_choice is not None:
+        answer_clean = normalized.strip().strip(".,!?").lower()
+        if answer_clean in _DENY_WORDS:
+            state.pending_two_app_choice = None
+            return NluOutcome(
+                response_text="Okay, cancelled.",
+                handled=True,
+                intent="system_open_app_cancelled",
+            )
+        pending_choice = state.pending_two_app_choice
+        sys_agent_opt = (
+            orchestrator.find_agent("system_open_app") if orchestrator is not None else None
+        )
+        sys_agent = sys_agent_opt if isinstance(sys_agent_opt, SystemAgent) else None
+        chosen_key = _resolve_two_app_answer(answer_clean, pending_choice.apps, sys_agent)
+        if chosen_key is not None:
+            state.pending_two_app_choice = None
+            return _execute_intent(
+                IntentMatch(
+                    intent="system_open_app",
+                    params={"app": chosen_key},
+                    confidence=1.0,
+                    matched_by="clarification",
+                ),
+                corrector,
+                state,
+                gate=gate,
+                verification=verification,
+                orchestrator=orchestrator,
+                raw_transcript=raw_text,
+                normalized_transcript=normalized,
+                planner=planner,
+                routine_manager=routine_manager,
+                audit_logger=audit_logger,
+            )
+        slot_match = router.match(normalized)
+        if slot_match is not None and not slot_match.needs_clarification:
+            state.pending_two_app_choice = None
+        else:
+            name1, name2 = pending_choice.apps[0][1], pending_choice.apps[1][1]
+            return NluOutcome(
+                response_text=f"Please say {name1}, {name2}, the first one, or the second one.",
+                handled=True,
+                intent="system_open_app_choice",
+            )
+
+    # Pending partial-open search slot ("I opened YouTube... What should I search for?").
+    if state.pending_partial_search is not None:
+        answer_clean = normalized.strip().strip(".,!?").lower()
+        if answer_clean in _DENY_WORDS:
+            state.pending_partial_search = None
+            return NluOutcome(
+                response_text="Okay, skipped.",
+                handled=True,
+                intent="partial_open_skipped",
+            )
+        slot_match = router.match(normalized)
+        if slot_match is not None and not slot_match.needs_clarification:
+            state.pending_partial_search = None
+        else:
+            partial_slot = state.pending_partial_search
+            state.pending_partial_search = None
+            query_text = normalized.strip(" .,!?")
+            if partial_slot.service in {"youtube", "youtube_music", "spotify"}:
+                target_intent = f"media_search_{partial_slot.service}"
+                slot_params: dict[str, Any] = {"query": query_text, "service": partial_slot.service}
+            else:
+                target_intent = "web_search"
+                slot_params = {"query": query_text}
+            return _execute_intent(
+                IntentMatch(
+                    intent=target_intent,
+                    params=slot_params,
+                    confidence=1.0,
+                    matched_by="clarification",
+                ),
+                corrector,
+                state,
+                gate=gate,
+                verification=verification,
+                orchestrator=orchestrator,
+                raw_transcript=raw_text,
+                normalized_transcript=normalized,
+                planner=planner,
+                routine_manager=routine_manager,
+                audit_logger=audit_logger,
+            )
+
+    # Pending missing-slot clarification (asks user directly for the missing value).
+    if state.pending_missing_slot is not None:
+        answer_clean = normalized.strip().strip(".,!?").lower()
+        if answer_clean in _DENY_WORDS:
+            state.pending_missing_slot = None
+            return NluOutcome(
+                response_text="Okay, skipped.",
+                handled=True,
+                intent="clarify_denied",
+            )
+        if answer_clean in _CONFIRM_WORDS:
+            prompt = state.pending_missing_slot.match.missing_slot_prompt or "Please provide the details."
+            return NluOutcome(
+                response_text=prompt,
+                handled=True,
+                intent=state.pending_missing_slot.match.intent,
+            )
+        slot_match = router.match(normalized)
+        if slot_match is not None and not slot_match.needs_clarification:
+            state.pending_missing_slot = None
+        else:
+            pending_slot = state.pending_missing_slot
+            state.pending_missing_slot = None
+            filled_match = _fill_missing_slot(pending_slot.match, normalized)
+            return _execute_intent(
+                filled_match,
+                corrector,
+                state,
+                gate=gate,
+                verification=verification,
+                orchestrator=orchestrator,
+                raw_transcript=raw_text,
+                normalized_transcript=normalized,
+                planner=planner,
+                routine_manager=routine_manager,
+                audit_logger=audit_logger,
+            )
 
     # Active DuckDuckGo search follow-ups (5-minute session TTL) run before general routing.
     if orchestrator is not None:
@@ -557,6 +887,29 @@ def _handle_nlu(
         )
         plan = active_planner.build_plan(normalized, source="voice")
         if plan.steps:
+            for step in plan.steps:
+                if step.intent == "system_open_app":
+                    edge_outcome = _maybe_handle_open_app_edge(
+                        str(step.params.get("app", "")),
+                        IntentMatch(
+                            intent=step.intent,
+                            params=dict(step.params),
+                            confidence=step.confidence,
+                            matched_by=step.matched_by,
+                        ),
+                        corrector,
+                        state,
+                        gate=gate,
+                        verification=verification,
+                        orchestrator=orchestrator,
+                        raw_transcript=raw_text,
+                        normalized_transcript=normalized,
+                        planner=planner,
+                        routine_manager=routine_manager,
+                        audit_logger=audit_logger,
+                    )
+                    if edge_outcome is not None:
+                        return edge_outcome
             exec_res = active_planner.execute_plan(
                 plan,
                 orchestrator,
@@ -600,15 +953,44 @@ def _handle_nlu(
         )
 
     if match.needs_clarification:
-        suggestion = match.suggested_phrase or match.intent
+        state.last_raw_transcript = without_wake or raw_text
+        if match.missing_slot_prompt:
+            state.pending_missing_slot = PendingMissingSlot(
+                match=match,
+                raw_transcript=raw_text,
+                expires_at=time.monotonic() + PENDING_SLOT_TTL_SECONDS,
+            )
+            return NluOutcome(
+                response_text=match.missing_slot_prompt,
+                handled=True,
+                intent=match.intent,
+            )
+        suggestion = match.suggested_phrase or match.intent.replace("_", " ")
         state.pending_clarification = match
         state.pending_raw_transcript = raw_text
-        state.last_raw_transcript = without_wake or raw_text
         return NluOutcome(
             response_text=f"Did you mean {suggestion}?",
             handled=True,
             intent=match.intent,
         )
+
+    if match.intent == "system_open_app":
+        edge_outcome = _maybe_handle_open_app_edge(
+            str(match.params.get("app", "")),
+            match,
+            corrector,
+            state,
+            gate=gate,
+            verification=verification,
+            orchestrator=orchestrator,
+            raw_transcript=raw_text,
+            normalized_transcript=normalized,
+            planner=planner,
+            routine_manager=routine_manager,
+            audit_logger=audit_logger,
+        )
+        if edge_outcome is not None:
+            return edge_outcome
 
     active_planner = planner
     if active_planner is None and orchestrator is not None and match.intent in {"plan_dry_run", "routine_run"}:
@@ -1323,6 +1705,11 @@ def main(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
                 logger.warning("Alert TTS failed: %s", exc)
 
         system_agent = SystemAgent(cfg.system)
+        router.set_known_apps(
+            alias
+            for app in system_agent.allowlist.apps.values()
+            for alias in (app.key, *app.aliases)
+        )
         knowledge_agent = KnowledgeAgent(kb, cfg.knowledge)
         media_agent = MediaAgent(
             cfg.media,

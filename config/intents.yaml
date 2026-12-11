@@ -396,7 +396,7 @@ intents:
     description: "Search YouTube Music for a song, artist, or playlist"
     exact: []
     patterns:
-      - '^(?:search(?: for)?|find|look up) (?P<query>.+?) (?:on|in) youtube music$'
+      - '^(?:search(?: for)?|find|look up|open|show) (?P<query>.+?) (?:on|in) youtube music$'
       - '^youtube music search(?: for)? (?P<query>.+)$'
     examples:
       - "search for lo-fi on youtube music"
@@ -415,7 +415,7 @@ intents:
     description: "Search YouTube for videos or music"
     exact: []
     patterns:
-      - '^(?:search(?: for)?|find|look up) (?P<query>.+?) (?:on|in) youtube$'
+      - '^(?:search(?: for)?|find|look up|open|show) (?P<query>.+?) (?:on|in) youtube$'
       - '^youtube search(?: for)? (?P<query>.+)$'
     examples:
       - "search for lo-fi beats on youtube"
@@ -433,7 +433,7 @@ intents:
     description: "Search Spotify for a song, artist, or playlist (search-only)"
     exact: []
     patterns:
-      - '^(?:search(?: for)?|find|look up) (?P<query>.+?) (?:on|in) spotify$'
+      - '^(?:search(?: for)?|find|look up|open|show) (?P<query>.+?) (?:on|in) spotify$'
       - '^spotify search(?: for)? (?P<query>.+)$'
     examples:
       - "search for lo-fi on spotify"

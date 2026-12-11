@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass, field
 from datetime import datetime
+import logging
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,11 @@ import yaml
 
 from core.config import SystemAgentConfig
 from orchestrator.base import Agent, AgentContext, AgentResult, RiskLevel
+
+logger = logging.getLogger(__name__)
+_UNRESOLVED_APP_SLOTS = frozenset(
+    {"", "it", "that", "this", "one", "app", "that app", "this app", "the app", "an app"}
+)
 
 
 @dataclass(frozen=True)
@@ -717,6 +723,16 @@ def _default_is_app_running(app: AllowlistedApp, expect_running: bool = True) ->
     return _probe_once()
 
 
+_FRIENDLY_APP_NAMES: dict[str, str] = {
+    "youtube": "YouTube",
+    "youtube music": "YouTube Music",
+    "pycharm": "PyCharm",
+    "spotify": "Spotify",
+    "vscode": "VS Code",
+    "whatsapp": "WhatsApp",
+}
+
+
 class SystemAgent(Agent):
     """Handles allowlisted Windows desktop controls and local read/search queries."""
 
@@ -747,6 +763,11 @@ class SystemAgent(Agent):
         )
         self._actions = actions if actions is not None else SystemActions()
 
+    @property
+    def allowlist(self) -> SystemAllowlist:
+        """Read-only view of loaded allowlist configuration and discovered apps."""
+        return self._allowlist
+
     def _is_blocked_query(self, raw_app: str) -> str | None:
         cleaned = raw_app.strip().lower()
         if not cleaned:
@@ -760,31 +781,56 @@ class SystemAgent(Agent):
                 return label
         return None
 
-    def _resolve_app(self, raw_app: str) -> AllowlistedApp | None:
-        cleaned = re.sub(r"\s+", " ", raw_app.strip().lower())
-        if not cleaned or any(ch in cleaned for ch in "&|;$><`"):
-            return None
-
+    def _sorted_alias_entries(self) -> list[tuple[str, AllowlistedApp, int]]:
         source_rank = {"config": 0, "desktop": 1, "start_menu": 2, "apps_folder": 3}
-        alias_entries: list[tuple[str, AllowlistedApp]] = []
+        entries: list[tuple[str, AllowlistedApp, int]] = []
+        seen: set[tuple[str, str]] = set()
         for app in sorted(
             self._allowlist.apps.values(),
             key=lambda a: (source_rank.get(a.source, 9), len(a.key)),
         ):
-            alias_entries.append((app.key, app))
-            for alias in app.aliases:
-                if alias != app.key:
-                    alias_entries.append((alias, app))
+            rank = source_rank.get(app.source, 9)
+            for raw_alias in (app.key, *app.aliases):
+                alias = re.sub(r"\s+", " ", raw_alias.strip().lower())
+                if not alias or (alias, app.key) in seen:
+                    continue
+                seen.add((alias, app.key))
+                entries.append((alias, app, rank))
+        return entries
 
+    @staticmethod
+    def format_app_display_name(app: AllowlistedApp) -> str:
+        """Return a readable capitalization for a resolved allowlisted application."""
+        key_clean = re.sub(r"\s+", " ", app.key.strip().lower())
+        if key_clean in _FRIENDLY_APP_NAMES:
+            return _FRIENDLY_APP_NAMES[key_clean]
+        for alias in (app.key, *app.aliases):
+            clean_alias = alias.strip()
+            if clean_alias.lower() == key_clean and any(ch.isupper() for ch in clean_alias):
+                return clean_alias
+        return key_clean.title()
+
+    def resolve_exact_app(self, raw_app: str) -> AllowlistedApp | None:
+        """Resolve an app only via exact key, exact alias, or collapsed exact name match."""
+        cleaned = re.sub(r"\s+", " ", raw_app.strip().lower())
+        if not cleaned or any(ch in cleaned for ch in "&|;$><`"):
+            return None
+        if self._is_blocked_query(cleaned) is not None:
+            return None
+
+        alias_entries = self._sorted_alias_entries()
         candidates = [cleaned]
         for article in ("the ", "my ", "a "):
             if cleaned.startswith(article) and len(cleaned) > len(article):
                 candidates.append(cleaned[len(article) :].strip())
+        for base in list(candidates):
+            if base.endswith(" app") and len(base) > 4:
+                candidates.append(base[:-4].strip())
 
         for cand in candidates:
             if cand in self._allowlist.apps:
                 return self._allowlist.apps[cand]
-            for alias, app in alias_entries:
+            for alias, app, _ in alias_entries:
                 if alias == cand:
                     return app
 
@@ -792,17 +838,105 @@ class SystemAgent(Agent):
             collapsed_cand = _collapse_name(cand)
             if not collapsed_cand:
                 continue
-            for alias, app in alias_entries:
+            for alias, app, _ in alias_entries:
                 if _collapse_name(alias) == collapsed_cand:
                     return app
+        return None
 
-        query_metaphone = jellyfish.metaphone(candidates[0])
+    def find_multiple_apps(self, raw_app: str) -> tuple[AllowlistedApp, ...]:
+        """Detect two or more distinct allowlisted apps mentioned inside an open target."""
+        cleaned = re.sub(r"\s+", " ", raw_app.strip().lower())
+        if not cleaned or any(ch in cleaned for ch in "&|;$><`"):
+            return ()
+        if self._is_blocked_query(cleaned) is not None:
+            return ()
+        if self.resolve_exact_app(cleaned) is not None:
+            return ()
+
+        alias_entries = [
+            entry for entry in self._sorted_alias_entries() if len(entry[0]) >= 2
+        ]
+        # Match longest aliases first so multi-word names ("youtube music") stay one app.
+        candidate_spans: list[tuple[int, int, int, int, AllowlistedApp]] = []
+        for alias, app, rank in alias_entries:
+            pattern = re.compile(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])")
+            for hit in pattern.finditer(cleaned):
+                candidate_spans.append(
+                    (hit.end() - hit.start(), rank, hit.start(), hit.end(), app)
+                )
+
+        candidate_spans.sort(key=lambda item: (-item[0], item[1], item[2]))
+        chosen: list[tuple[int, AllowlistedApp]] = []
+        occupied: list[tuple[int, int]] = []
+        seen_keys: set[str] = set()
+        for _length, _rank, start, end, app in candidate_spans:
+            if any(not (end <= o_start or start >= o_end) for o_start, o_end in occupied):
+                continue
+            occupied.append((start, end))
+            if app.key not in seen_keys:
+                seen_keys.add(app.key)
+                chosen.append((start, app))
+
+        chosen.sort(key=lambda item: item[0])
+        apps = tuple(app for _pos, app in chosen)
+        return apps if len(apps) >= 2 else ()
+
+    def match_longest_alias_prefix(self, raw_app: str) -> tuple[AllowlistedApp, str] | None:
+        """Match '<known app alias> <garbled remainder>' using longest alias prefix."""
+        stripped = re.sub(r"\s+", " ", raw_app.strip())
+        if not stripped or any(ch in stripped for ch in "&|;$><`"):
+            return None
+        if self._is_blocked_query(stripped) is not None:
+            return None
+        if self.resolve_exact_app(stripped) is not None:
+            return None
+        if len(self.find_multiple_apps(stripped)) >= 2:
+            return None
+
+        work = stripped
+        for article in ("the ", "my ", "a "):
+            if work.lower().startswith(article) and len(work) > len(article):
+                work = work[len(article) :].strip()
+                break
+
+        work_lower = work.lower()
+        entries = sorted(
+            [e for e in self._sorted_alias_entries() if len(e[0]) >= 2],
+            key=lambda item: (-len(item[0]), item[2]),
+        )
+        for alias, app, _ in entries:
+            if work_lower.startswith(alias) and len(work) > len(alias):
+                next_char = work[len(alias)]
+                if not next_char.isspace():
+                    continue
+                remainder = work[len(alias) :].strip(" ,.")
+                if remainder and remainder.lower() != "app":
+                    return app, remainder
+        return None
+
+    def _resolve_app(self, raw_app: str) -> AllowlistedApp | None:
+        exact = self.resolve_exact_app(raw_app)
+        if exact is not None:
+            return exact
+
+        cleaned = re.sub(r"\s+", " ", raw_app.strip().lower())
+        if not cleaned or any(ch in cleaned for ch in "&|;$><`"):
+            return None
+
+        alias_entries = [(alias, app) for alias, app, _ in self._sorted_alias_entries()]
+        candidate = cleaned
+        for article in ("the ", "my ", "a "):
+            if cleaned.startswith(article) and len(cleaned) > len(article):
+                candidate = cleaned[len(article) :].strip()
+                break
+
+        query_metaphone = jellyfish.metaphone(candidate)
         best_score = 0.0
         best_app: AllowlistedApp | None = None
         for alias, app in alias_entries:
             score = max(
-                float(fuzz.ratio(candidates[0], alias)),
-                float(fuzz.token_sort_ratio(candidates[0], alias)),
+                float(fuzz.ratio(candidate, alias)),
+                float(fuzz.token_sort_ratio(candidate, alias)),
             )
             if query_metaphone and jellyfish.metaphone(alias) == query_metaphone:
                 score = min(100.0, score + 10.0)
@@ -866,8 +1000,13 @@ class SystemAgent(Agent):
 
     def _handle_open_app(self, params: dict[str, Any]) -> AgentResult:
         raw_app = str(params.get("app", "")).strip()
-        if raw_app.lower() in {"it", "that", "this", "one"}:
-            return AgentResult(False, "Which one do you mean?")
+        if raw_app.lower() in _UNRESOLVED_APP_SLOTS:
+            logger.debug("Unresolved app slot or pronoun in system_open_app: %r", raw_app)
+            return AgentResult(
+                False,
+                "Which app do you mean?",
+                {"_audit_result": "unresolved_app_slot", "_non_retryable": True},
+            )
         app = self._resolve_app(raw_app)
         has_verifier = (
             self._actions.is_app_running_fn is not None
@@ -906,7 +1045,12 @@ class SystemAgent(Agent):
                 False, f"Access to '{blocked}' is blocked by allowlist rules."
             )
         if app is None:
-            return AgentResult(False, f"'{raw_app or 'that app'}' is not on the allowlist.")
+            logger.debug("Rejected system_open_app because %r is not on allowlist.", raw_app)
+            return AgentResult(
+                False,
+                f"I couldn't find an app called {raw_app}.",
+                {"_audit_result": "not_on_allowlist", "_non_retryable": True},
+            )
         try:
             message = self._actions.open_app_fn(app)
         except Exception as exc:
@@ -915,8 +1059,13 @@ class SystemAgent(Agent):
 
     def _handle_close_app(self, params: dict[str, Any]) -> AgentResult:
         raw_app = str(params.get("app", "")).strip()
-        if raw_app.lower() in {"it", "that", "this", "one"}:
-            return AgentResult(False, "Which one do you mean?")
+        if raw_app.lower() in _UNRESOLVED_APP_SLOTS:
+            logger.debug("Unresolved app slot or pronoun in system_close_app: %r", raw_app)
+            return AgentResult(
+                False,
+                "Which app do you mean?",
+                {"_audit_result": "unresolved_app_slot", "_non_retryable": True},
+            )
         app = self._resolve_app(raw_app)
         if app is None or app.source != "config":
             blocked = self._is_blocked_query(raw_app)
@@ -925,7 +1074,12 @@ class SystemAgent(Agent):
                     False, f"Access to '{blocked}' is blocked by allowlist rules."
                 )
         if app is None:
-            return AgentResult(False, f"'{raw_app or 'that app'}' is not on the allowlist.")
+            logger.debug("Rejected system_close_app because %r is not on allowlist.", raw_app)
+            return AgentResult(
+                False,
+                f"I couldn't find an app called {raw_app}.",
+                {"_audit_result": "not_on_allowlist", "_non_retryable": True},
+            )
         try:
             count = self._actions.close_app_fn(app)
         except Exception as exc:

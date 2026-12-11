@@ -168,9 +168,18 @@ class Orchestrator:
             )
 
         if self._audit is not None:
+            audit_reason = (
+                result.data.get("_audit_result")
+                if isinstance(result.data, dict)
+                else None
+            )
             self._audit.log(
                 score=verification.score,
                 intent=intent,
-                result="executed" if result.success else "agent_failed",
+                result=(
+                    "executed"
+                    if result.success
+                    else (str(audit_reason) if audit_reason else "agent_failed")
+                ),
             )
         return result
