@@ -6,7 +6,7 @@ intents:
     description: "Preview execution plan and step risk levels without executing"
     exact: []
     patterns:
-      - '^what would you do if i said[,:\s]+(?P<command>.+)$'
+      - '^what would you do if i (?:said|say|set)[,:\s]+(?P<command>.+)$'
       - '^dry run[,:\s]+(?P<command>.+)$'
     examples:
       - "what would you do if i said open notepad"
@@ -108,7 +108,8 @@ intents:
     description: "Close an allowlisted running application"
     exact: []
     patterns:
-      - '^(?:close|quit|stop) (?!the (?:music|audio|playback|media)$)(?!(?:music|audio|playback|media)$)(?P<app>[a-z0-9 ._+-]+)$'
+      - '^(?:close|quit|stop) (?!the (?:music|audio|playback|media)$)(?!(?:music|audio|playback|media|it|that|youtube|youtube music|the video|media window|playback window)$)(?P<app>[a-z0-9 ._+-]+)$'
+      - '^(?:close|quit) (?P<app>it|that)$'
     examples:
       - "close chrome"
       - "close notepad"
@@ -382,27 +383,164 @@ intents:
       - "complete task 1"
       - "mark buy milk as done"
 
+  media_play_youtube_music:
+    description: "Open YouTube Music search results for a requested song or artist"
+    exact: []
+    patterns:
+      - '^(?:play|put on) (?P<query>.+?) (?:on|in) youtube music$'
+    examples:
+      - "open jazz on youtube music"
+      - "search lofi on youtube music"
+
+  media_search_youtube_music:
+    description: "Search YouTube Music for a song, artist, or playlist"
+    exact: []
+    patterns:
+      - '^(?:search(?: for)?|find|look up) (?P<query>.+?) (?:on|in) youtube music$'
+      - '^youtube music search(?: for)? (?P<query>.+)$'
+    examples:
+      - "search for lo-fi on youtube music"
+      - "search jazz music on youtube music"
+
+  media_play_youtube:
+    description: "Open YouTube search results for a requested query"
+    exact: []
+    patterns:
+      - '^(?:play|put on) (?P<query>.+?) (?:on|in) youtube$'
+    examples:
+      - "open video on youtube"
+      - "search python tutorial on youtube"
+
+  media_search_youtube:
+    description: "Search YouTube for videos or music"
+    exact: []
+    patterns:
+      - '^(?:search(?: for)?|find|look up) (?P<query>.+?) (?:on|in) youtube$'
+      - '^youtube search(?: for)? (?P<query>.+)$'
+    examples:
+      - "search for lo-fi beats on youtube"
+      - "search acoustic covers on youtube"
+
+  media_play_spotify:
+    description: "Open Spotify search results for a requested song or artist (search-only)"
+    exact: []
+    patterns:
+      - '^(?:play|put on) (?P<query>.+?) (?:on|in) spotify$'
+    examples:
+      - "open spotify search for jazz"
+
+  media_search_spotify:
+    description: "Search Spotify for a song, artist, or playlist (search-only)"
+    exact: []
+    patterns:
+      - '^(?:search(?: for)?|find|look up) (?P<query>.+?) (?:on|in) spotify$'
+      - '^spotify search(?: for)? (?P<query>.+)$'
+    examples:
+      - "search for lo-fi on spotify"
+
   media_play:
     description: "Play or resume local audio/media"
     exact:
+      - "play"
       - "play music"
+      - "resume"
       - "resume music"
       - "resume playback"
+      - "resume media"
+      - "continue playback"
     patterns:
-      - '^play (?P<query>.+)$'
+      - '^(?:resume|continue)(?: the)?(?: music| audio| playback| media)$'
+      - '^play (?!another one$|next result$|the next result$|the next one$|next one$|result \d+$|(?:the )?(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th) one$)(?P<query>.+)$'
     examples:
       - "play some relaxing music"
       - "put on a song"
       - "resume audio playback"
 
+  media_play_result_choice:
+    description: "Pick another or numbered video candidate from the active media search session"
+    exact:
+      - "play another one"
+      - "next result"
+      - "play next result"
+      - "play the next result"
+      - "try another one"
+      - "another one"
+    patterns:
+      - '^play (?:the )?(?P<choice>first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th) one$'
+      - '^play (?:the )?(?P<choice>next|another) (?:one|result)$'
+      - '^play result (?P<choice>\d+)$'
+    examples: []
+
+  media_close:
+    description: "Close a Swiby-launched YouTube or YouTube Music app window"
+    exact:
+      - "close youtube"
+      - "close youtube music"
+      - "close the video"
+      - "close media window"
+      - "close playback window"
+    patterns:
+      - '^(?:close|quit) (?:the )?(?P<service>youtube music|youtube)(?: (?:app|window|video))?$'
+    examples: []
+
+  media_volume:
+    description: "Adjust or mute media output volume"
+    exact:
+      - "media volume up"
+      - "media volume down"
+      - "mute media"
+      - "unmute media"
+    patterns:
+      - '^(?:turn |set )?media volume (?P<direction>up|down)(?: by (?P<level>\d{1,3}))?$'
+      - '^(?:set |change )?media volume (?:to )?(?P<level>\d{1,3})(?: percent|%)?$'
+      - '^(?P<action>increase|raise|lower|decrease) (?:the )?media volume(?: by (?P<level>\d{1,3}))?$'
+      - '^(?P<action>mute|unmute) (?:the )?media(?: audio| volume| playback)?$'
+    examples:
+      - "media volume up"
+      - "media volume down"
+      - "mute media audio"
+
+  media_next:
+    description: "Skip to the next media track"
+    exact:
+      - "next"
+      - "next track"
+      - "next song"
+      - "skip track"
+      - "skip song"
+    patterns:
+      - '^(?:next|skip)(?: the)?(?: track| song| music| audio)$'
+    examples:
+      - "next track"
+      - "skip this song"
+
+  media_previous:
+    description: "Return to the previous media track"
+    exact:
+      - "previous track"
+      - "previous song"
+      - "prev track"
+      - "previous"
+    patterns:
+      - '^(?:previous|last|prev)(?: the)? (?:track|song|music)$'
+    examples:
+      - "previous track"
+      - "go back to the previous song"
+
   media_pause:
     description: "Pause or stop current media playback"
     exact:
       - "pause"
+      - "pause it"
       - "pause music"
+      - "pause media"
+      - "stop"
+      - "stop it"
       - "stop music"
+      - "stop playback"
+      - "stop media"
     patterns:
-      - '^(?:pause|stop)(?: the)?(?: music| audio| playback| media)?$'
+      - '^(?:pause|stop)(?: the)?(?: music| audio| playback| media)$'
     examples:
       - "pause the music"
       - "stop playing audio"

@@ -188,3 +188,129 @@ def test_remove_low_freq_rumble_cleans_dc_and_preserves_speech_and_flat_arrays()
     # Speech peak stays near ~0.05-0.08 instead of ~0.35 rumble-dominated peak.
     assert float(np.max(np.abs(cleaned[300:-300]))) < 0.12
     assert float(np.mean(cleaned)) < 0.01
+
+
+def test_persistent_audio_capture_ring_buffer_preroll_and_5min_idle(caplog) -> None:
+    from dataclasses import replace
+    import logging
+    from core.audio import AudioCapture, clear_audio_buffer
+
+    class _FakeStream:
+        def __init__(self, **_kwargs) -> None:
+            self.active = True
+            self.stopped = False
+            self.closed = False
+
+        def start(self) -> None:
+            self.active = True
+
+        def stop(self) -> None:
+            self.stopped = True
+            self.active = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    cfg = replace(
+        _make_audio_config(),
+        auto_adapt_devices=True,
+        pre_roll_seconds=0.6,
+        ring_buffer_seconds=2.0,
+    )
+    devices = [
+        {"name": "Headset (CMF Buds Hands-Free)", "hostapi": 0, "max_input_channels": 1, "default_samplerate": 16000.0},
+    ]
+    hostapis = [{"name": "Windows WASAPI"}]
+
+    caplog.set_level(logging.DEBUG, logger="core.audio")
+    with patch("core.audio.sd.InputStream", side_effect=lambda **kw: _FakeStream(**kw)), patch(
+        "core.audio.sd.query_devices", return_value=devices
+    ), patch("core.audio.sd.query_hostapis", return_value=hostapis):
+        cap = AudioCapture(cfg)
+        cap.start(reason="startup")
+        assert cap.open_count == 1
+        assert cap.reopen_count == 0
+
+        # Push 2.5s of identifiable audio via callback into ring buffer + queue.
+        for idx in range(78):
+            chunk = np.full((512, 1), 0.01 * ((idx % 10) + 1), dtype=np.float32)
+            cap._callback(chunk, 512, None, 0)  # type: ignore[arg-type]
+
+        pre_roll = cap.get_pre_roll()
+        assert pre_roll is not None
+        assert pre_roll.size == int(round(0.6 * 16000))
+        clear_audio_buffer(pre_roll)
+
+        # Simulated 5-minute idle run (100 checks at 3s intervals) without device changes:
+        # stream stays open and open_count remains exactly 1.
+        for _ in range(100):
+            assert cap.check_device_change() is None
+        assert cap.open_count == 1
+        assert cap.reopen_count == 0
+        assert "open_count=1" in caplog.text
+
+        # Drain queue without closing stream.
+        drained = cap.drain_pending(clear_ring=False)
+        assert drained > 0
+        assert cap.is_open is True
+        assert cap.open_count == 1
+
+        # Device change triggers reopen with a logged reason.
+        devices[0]["name"] = "Microphone Array (Intel)"
+        reason = cap.check_device_change()
+        assert reason is not None and "preferred_device_changed" in reason
+        cap.reopen(reason)
+        assert cap.reopen_count == 1
+        assert cap.open_count == 2
+        cap.stop()
+        assert cap.is_open is False
+
+
+def test_audio_check_clipping_estimate_and_temp_cleanup(tmp_path: Path) -> None:
+    from scripts.audio_check import analyze_clip, run_audio_check
+
+    # 200ms silence pre-roll followed by speech looks clean ("ok").
+    clean = np.concatenate(
+        [np.zeros(3200, dtype=np.float32), np.full(12800, 0.25, dtype=np.float32)]
+    )
+    m_clean = analyze_clip(clean, 16000)
+    assert m_clean.first_100ms_rms == 0.0
+    assert m_clean.start_clip_estimate.startswith("ok") or "low_preroll_energy" in m_clean.start_clip_estimate
+
+    # Full-energy speech already slamming sample 0 flags possible start clipping.
+    abrupt = np.full(8000, 0.35, dtype=np.float32)
+    m_abrupt = analyze_clip(abrupt, 16000)
+    assert "possible_start_clipping" in m_abrupt.start_clip_estimate
+
+    # Verify temporary debug WAVs are removed unless keep=True.
+    settings_path = Path(__file__).resolve().parent.parent / "config" / "settings.yaml"
+    debug_dir = tmp_path / "debug"
+    with patch("scripts.audio_check.AudioCapture") as fake_cap_cls, patch(
+        "scripts.audio_check.SileroVAD"
+    ) as fake_vad_cls:
+        fake_cap = fake_cap_cls.return_value
+        fake_cap.active_device_name = "Test Mic"
+        fake_cap.active_sample_rate = 16000
+        fake_cap.open_count = 1
+        fake_cap.reopen_count = 0
+        fake_cap.get_pre_roll.return_value = None
+        fake_vad_cls.return_value.record_utterance.return_value = np.full(1600, 0.2, dtype=np.float32)
+
+        metrics = run_audio_check(
+            settings_path,
+            count=2,
+            keep=False,
+            debug_dir=debug_dir,
+            input_fn=lambda _p: "",
+        )
+        assert len(metrics) == 2
+        assert list(debug_dir.glob("*.wav")) == []
+
+        run_audio_check(
+            settings_path,
+            count=1,
+            keep=True,
+            debug_dir=debug_dir,
+            input_fn=lambda _p: "",
+        )
+        assert len(list(debug_dir.glob("*.wav"))) == 1

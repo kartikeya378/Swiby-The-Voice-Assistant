@@ -26,6 +26,7 @@ from core.audio import (
     select_preferred_input_device,
 )
 from agents.knowledge_agent import KnowledgeAgent
+from agents.media_agent import MediaAgent
 from agents.productivity_agent import ProductivityAgent
 from agents.system_agent import SystemAgent
 from agents.web_agent import WebAgent
@@ -257,9 +258,17 @@ def _execute_intent(
         if agent_result is not None:
             merged_entities = dict(match.params)
             if isinstance(agent_result.data, dict):
-                for key in ("app", "location", "task", "note_id"):
+                for key in ("app", "location", "task", "note_id", "service"):
                     if key in agent_result.data and key not in merged_entities:
                         merged_entities[key] = agent_result.data[key]
+                cands = agent_result.data.get("media_session_candidates")
+                if isinstance(cands, tuple) and cands:
+                    state.context_memory.set_media_session(
+                        service=str(agent_result.data.get("service", "youtube")),
+                        query=str(agent_result.data.get("query", "")),
+                        candidates=cands,
+                        current_index=int(agent_result.data.get("media_session_index", 0)),
+                    )
             state.context_memory.record_turn(
                 raw_text=raw_transcript,
                 normalized_text=normalized_transcript,
@@ -346,6 +355,100 @@ def _handle_nlu(
                     audit_logger=audit_logger,
                 )
 
+    # Pending vague-query slot ("Which song or artist?") lets recognised commands bypass to normal routing.
+    if orchestrator is not None:
+        media_agent = orchestrator.find_agent("media_play")
+        if isinstance(media_agent, MediaAgent) and media_agent.has_pending_query_clarification():
+            answer_clean = normalized.strip().strip(".,!?").lower()
+            if answer_clean in _DENY_WORDS:
+                media_agent.clear_pending_query_clarification()
+                return NluOutcome(
+                    response_text="Okay, cancelled.",
+                    handled=True,
+                    intent="media_play_cancelled",
+                )
+            slot_match = router.match(normalized)
+            is_recognised_command = (
+                slot_match is not None
+                and not slot_match.needs_clarification
+            )
+            if is_recognised_command:
+                media_agent.clear_pending_query_clarification()
+            else:
+                saved_service, slot_active = media_agent.consume_pending_query_clarification()
+                if slot_active:
+                    song_text = normalized.strip().strip(".,!?")
+                    svc_override = re.match(
+                        r"^(?:play\s+|put on\s+)?(?P<q>.+?)\s+(?:on|in)\s+(?P<svc>youtube music|youtube|spotify)\s*$",
+                        song_text,
+                        flags=re.IGNORECASE,
+                    )
+                    if svc_override:
+                        song_query = svc_override.group("q").strip()
+                        svc_key = svc_override.group("svc").strip().lower().replace(" ", "_")
+                        target_intent = f"media_play_{svc_key}"
+                        slot_params: dict[str, Any] = {"query": song_query, "service": svc_key}
+                    elif saved_service in {"youtube", "youtube_music", "spotify"}:
+                        target_intent = f"media_play_{saved_service}"
+                        slot_params = {"query": song_text, "service": saved_service}
+                    else:
+                        target_intent = "media_play"
+                        slot_params = {"query": song_text}
+                    return _execute_intent(
+                        IntentMatch(
+                            intent=target_intent,
+                            params=slot_params,
+                            confidence=1.0,
+                            matched_by="clarification",
+                        ),
+                        corrector,
+                        state,
+                        gate=gate,
+                        verification=verification,
+                        orchestrator=orchestrator,
+                        raw_transcript=raw_text,
+                        normalized_transcript=normalized,
+                        planner=planner,
+                        routine_manager=routine_manager,
+                        audit_logger=audit_logger,
+                    )
+
+    # Pending media service choice ("YouTube or YouTube Music?") runs via Orchestrator gate.
+    if orchestrator is not None:
+        media_agent = orchestrator.find_agent("media_play")
+        if isinstance(media_agent, MediaAgent) and media_agent.has_pending_play_choice():
+            answer_clean = normalized.strip().strip(".,!?").lower()
+            if answer_clean in _DENY_WORDS:
+                media_agent.clear_pending_play_choice()
+                return NluOutcome(
+                    response_text="Okay, cancelled.",
+                    handled=True,
+                    intent="media_play_cancelled",
+                )
+            resolved_choice = media_agent.resolve_pending_service_choice(normalized)
+            if resolved_choice is not None:
+                svc_key, pending_query = resolved_choice
+                target_intent = f"media_play_{svc_key}"
+                return _execute_intent(
+                    IntentMatch(
+                        intent=target_intent,
+                        params={"query": pending_query, "service": svc_key},
+                        confidence=1.0,
+                        matched_by="clarification",
+                    ),
+                    corrector,
+                    state,
+                    gate=gate,
+                    verification=verification,
+                    orchestrator=orchestrator,
+                    raw_transcript=raw_text,
+                    normalized_transcript=normalized,
+                    planner=planner,
+                    routine_manager=routine_manager,
+                    audit_logger=audit_logger,
+                )
+            media_agent.clear_pending_play_choice()
+
     # Medium-risk forget confirmation handled before general routing while speaker verified.
     if orchestrator is not None:
         knowledge_agent = orchestrator.find_agent("knowledge_forget")
@@ -430,11 +533,22 @@ def _handle_nlu(
             normalized = corrector.correct(override.group(1))
 
     top_match = router.match(normalized)
+    needs_open_app_resplit = (
+        top_match is not None
+        and top_match.intent == "system_open_app"
+        and bool(
+            re.search(
+                r"\b(?:and|then|search)\b",
+                str(top_match.params.get("app", "")),
+                flags=re.IGNORECASE,
+            )
+        )
+    )
     # Multi-step utterance planning (unless top-level dry-run / routine / correction / learn).
     if (
         orchestrator is not None
         and (top_match is None or top_match.intent not in {"plan_dry_run", "vocab_correct_previous", "vocab_learn_spelled_word"})
-        and len(split_command_clauses(normalized)) > 1
+        and (len(split_command_clauses(normalized, router=router)) > 1 or needs_open_app_resplit)
     ):
         active_planner = planner or Planner(
             router=router,
@@ -453,11 +567,23 @@ def _handle_nlu(
             if exec_res.executed_steps:
                 last_step = exec_res.executed_steps[-1]
                 last_res = exec_res.step_results[-1]
+                step_entities = dict(last_step.params)
+                if isinstance(last_res.data, dict):
+                    if "service" in last_res.data and "service" not in step_entities:
+                        step_entities["service"] = last_res.data["service"]
+                    cands = last_res.data.get("media_session_candidates")
+                    if isinstance(cands, tuple) and cands:
+                        state.context_memory.set_media_session(
+                            service=str(last_res.data.get("service", "youtube")),
+                            query=str(last_res.data.get("query", "")),
+                            candidates=cands,
+                            current_index=int(last_res.data.get("media_session_index", 0)),
+                        )
                 state.context_memory.record_turn(
                     raw_text=raw_text,
                     normalized_text=last_step.raw_clause,
                     intent=last_step.intent,
-                    entities=dict(last_step.params),
+                    entities=step_entities,
                     result_message=last_res.message,
                     success=last_res.success,
                 )
@@ -534,14 +660,31 @@ def _emit_and_speak(
         if result.language_probability is not None
         else "n/a"
     )
+    avg_lp_str = f"{result.avg_logprob:.3f}" if result.avg_logprob is not None else "n/a"
+    no_sp_str = f"{result.no_speech_prob:.3f}" if result.no_speech_prob is not None else "n/a"
     print(f"[Swiby] Language: {lang_display} (prob={prob_display})")
 
     if not result.text:
+        logger.debug(
+            "Empty transcript metrics: lang=%s prob=%s avg_logprob=%s no_speech_prob=%s",
+            lang_display,
+            prob_display,
+            avg_lp_str,
+            no_sp_str,
+        )
         print("[Swiby] Could not transcribe speech.")
         if audit_logger is not None:
             audit_logger.log(score=speaker_score, intent="none", result="empty_transcript")
         return ""
 
+    logger.info(
+        "Transcript stats: text=%r lang=%s prob=%s avg_logprob=%s no_speech_prob=%s",
+        result.text,
+        lang_display,
+        prob_display,
+        avg_lp_str,
+        no_sp_str,
+    )
     print(f"[Swiby] Transcript: {result.text}")
 
     should_exit = False
@@ -730,11 +873,31 @@ def run_once(
     orchestrator: Orchestrator | None = None,
     planner: Planner | None = None,
     routine_manager: RoutineManager | None = None,
+    capture: AudioCapture | None = None,
+    pre_roll: np.ndarray | None = None,
 ) -> str:
     """Capture one spoken utterance, verify speaker, transcribe, wipe audio, and speak."""
     print("[Swiby] Listening... speak now.")
-    with AudioCapture(cfg.audio) as capture:
-        audio = vad.record_utterance(capture)
+    if capture is None:
+        with AudioCapture(cfg.audio) as local_capture:
+            if pre_roll is not None:
+                audio = vad.record_utterance(local_capture, initial_audio=pre_roll)
+            else:
+                audio = vad.record_utterance(local_capture)
+    else:
+        pulled_pre_roll = (
+            pre_roll
+            if pre_roll is not None
+            else capture.get_pre_roll(cfg.audio.pre_roll_seconds)
+        )
+        try:
+            if pulled_pre_roll is not None:
+                audio = vad.record_utterance(capture, initial_audio=pulled_pre_roll)
+            else:
+                audio = vad.record_utterance(capture)
+        finally:
+            if pre_roll is None:
+                clear_audio_buffer(pulled_pre_roll)
     return _process_audio(
         cfg,
         audio,
@@ -773,35 +936,48 @@ def handle_vad_stt_wake(
     orchestrator: Orchestrator | None = None,
     planner: Planner | None = None,
     routine_manager: RoutineManager | None = None,
+    capture: AudioCapture | None = None,
 ) -> str:
     """Process a VadSttWakeDetector outcome (command, wake-only, follow-up, or hotkey)."""
     if outcome.trigger == "lockout":
         return ""
 
     if outcome.trigger == "hotkey":
-        out = run_once(
-            cfg,
-            vad,
-            stt,
-            tts,
-            corrector=corrector,
-            router=router,
-            kb=kb,
-            state=state,
-            stop_event=stop_event,
-            speaker_verifier=speaker_verifier,
-            audit_logger=audit_logger,
-            lockout_manager=lockout_manager,
-            gate=gate,
-            orchestrator=orchestrator,
-            planner=planner,
-            routine_manager=routine_manager,
+        hk_pre_roll = (
+            capture.get_pre_roll(cfg.audio.pre_roll_seconds)
+            if capture is not None
+            else None
         )
+        try:
+            out = run_once(
+                cfg,
+                vad,
+                stt,
+                tts,
+                corrector=corrector,
+                router=router,
+                kb=kb,
+                state=state,
+                stop_event=stop_event,
+                speaker_verifier=speaker_verifier,
+                audit_logger=audit_logger,
+                lockout_manager=lockout_manager,
+                gate=gate,
+                orchestrator=orchestrator,
+                planner=planner,
+                routine_manager=routine_manager,
+                capture=capture,
+                pre_roll=hk_pre_roll,
+            )
+        finally:
+            clear_audio_buffer(hk_pre_roll)
     elif outcome.result is None:
         return ""
     elif not outcome.remainder:
         print("[Swiby] Wake word heard. Listening for command...")
         tts.speak("Yes?")
+        if capture is not None:
+            capture.drain_pending(clear_ring=True)
         out = run_once(
             cfg,
             vad,
@@ -819,6 +995,7 @@ def handle_vad_stt_wake(
             orchestrator=orchestrator,
             planner=planner,
             routine_manager=routine_manager,
+            capture=capture,
         )
     else:
         out = _emit_and_speak(
@@ -917,10 +1094,17 @@ def capture_post_wake_audio(
     pre_roll: np.ndarray | None,
     should_abort: Callable[[], bool] | None = None,
     no_speech_timeout_s: float | None = None,
+    pre_roll_seconds: float | None = None,
 ) -> np.ndarray | None:
     """Run Silero VAD only after a wake or hotkey trigger, preserving optional pre-roll."""
+    pulled_ring: np.ndarray | None = None
     try:
-        initial = None if trigger == "hotkey" else pre_roll
+        if trigger == "hotkey":
+            if pre_roll is None and hasattr(capture, "get_pre_roll"):
+                pulled_ring = capture.get_pre_roll(pre_roll_seconds)  # type: ignore[attr-defined]
+            initial = pulled_ring
+        else:
+            initial = pre_roll
         return vad.record_utterance(
             capture,  # type: ignore[arg-type]
             should_abort=should_abort,
@@ -929,6 +1113,7 @@ def capture_post_wake_audio(
         )
     finally:
         clear_audio_buffer(pre_roll)
+        clear_audio_buffer(pulled_ring)
 
 
 def handle_openwakeword_wake(
@@ -950,6 +1135,7 @@ def handle_openwakeword_wake(
     orchestrator: Orchestrator | None = None,
     planner: Planner | None = None,
     routine_manager: RoutineManager | None = None,
+    capture: AudioCapture | None = None,
 ) -> str:
     """Process post-wake audio and prompt 'Yes?' for command when only wake word was heard."""
     if audio is not None and audio.size > 0:
@@ -981,6 +1167,8 @@ def handle_openwakeword_wake(
         return ""
     print("[Swiby] Wake word heard. Listening for command...")
     tts.speak("Yes?")
+    if capture is not None:
+        capture.drain_pending(clear_ring=True)
     return run_once(
         cfg,
         vad,
@@ -998,6 +1186,7 @@ def handle_openwakeword_wake(
         orchestrator=orchestrator,
         planner=planner,
         routine_manager=routine_manager,
+        capture=capture,
     )
 
 
@@ -1072,11 +1261,15 @@ def main(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
         low_confidence_threshold=cfg.nlu.low_confidence_threshold,
         exit_phrases=cfg.nlu.exit_phrases,
         wake_variants=corrector.wake_variants,
+        filler_words=cfg.nlu.filler_words,
         model_name=cfg.nlu.minilm_model_name,
         cache_dir=cfg.nlu.minilm_cache_dir,
     )
     state = SessionState(
-        context_memory=ContextMemory(max_turns=cfg.orchestrator.max_context_turns),
+        context_memory=ContextMemory(
+            max_turns=cfg.orchestrator.max_context_turns,
+            media_session_ttl_s=float(cfg.media.media_session_ttl_seconds),
+        ),
         undo_stack=UndoStack(max_entries=cfg.orchestrator.max_undo_entries),
     )
     audit_logger = AuditLogger(cfg.security.audit_log_path)
@@ -1131,12 +1324,17 @@ def main(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
 
         system_agent = SystemAgent(cfg.system)
         knowledge_agent = KnowledgeAgent(kb, cfg.knowledge)
+        media_agent = MediaAgent(
+            cfg.media,
+            kb=kb,
+            context_memory=state.context_memory,
+        )
         productivity_agent = ProductivityAgent(
             kb, cfg.productivity, notify_fn=_notify_alert
         )
         web_agent = WebAgent(cfg.web, kb)
         orchestrator = Orchestrator(
-            [system_agent, knowledge_agent, productivity_agent, web_agent],
+            [system_agent, media_agent, knowledge_agent, productivity_agent, web_agent],
             gate=gate,
             audit_logger=audit_logger,
             undo_stack=state.undo_stack,
@@ -1214,6 +1412,15 @@ def main(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
                 trigger_event.clear()
                 print("[Swiby] Hard-mute ON (mic capture stopped).")
 
+        capture = AudioCapture(cfg.audio)
+
+        def on_idle_check() -> None:
+            nonlocal last_devices
+            change_reason = capture.check_device_change()
+            if change_reason is not None:
+                capture.reopen(change_reason)
+                last_devices = _adapt_audio_devices(cfg, tts, last_devices)
+
         with PushToTalkListener(
             hotkey=cfg.hotkey.push_to_talk,
             on_trigger=on_hotkey,
@@ -1222,10 +1429,15 @@ def main(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
             on_hard_mute=on_hard_mute,
         ):
             try:
+                capture.start(reason="startup")
                 while not stop_event.is_set():
                     if mute_event.is_set():
+                        if capture.is_open:
+                            capture.stop()
                         stop_event.wait(timeout=0.25)
                         continue
+                    if not capture.is_open:
+                        capture.start(reason="unmute")
                     if lockout_manager.is_locked_out:
                         if not handle_lockout(
                             lockout_manager,
@@ -1241,31 +1453,29 @@ def main(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
 
                     if vad_stt_detector is not None:
                         try:
-                            with AudioCapture(cfg.audio) as capture:
-                                outcome = vad_stt_detector.wait_for_utterance(
-                                    capture,
-                                    stop_event,
-                                    hotkey_event=trigger_event,
-                                    followup_deadline=state.followup_until,
-                                    return_on_idle=cfg.audio.auto_adapt_devices,
-                                    idle_timeout_s=(
-                                        cfg.audio.device_check_interval_s
-                                        if cfg.audio.auto_adapt_devices
-                                        else None
-                                    ),
-                                    mute_event=mute_event,
-                                )
+                            outcome = vad_stt_detector.wait_for_utterance(
+                                capture,
+                                stop_event,
+                                hotkey_event=trigger_event,
+                                followup_deadline=state.followup_until,
+                                return_on_idle=False,
+                                idle_timeout_s=(
+                                    cfg.audio.device_check_interval_s
+                                    if cfg.audio.auto_adapt_devices
+                                    else None
+                                ),
+                                mute_event=mute_event,
+                                on_idle=on_idle_check if cfg.audio.auto_adapt_devices else None,
+                            )
                         except sd.PortAudioError as exc:
-                            logger.warning("Audio device interrupted (%s); re-adapting...", exc)
+                            logger.warning("Audio device interrupted (%s); reopening...", exc)
                             time.sleep(0.5)
                             last_devices = _adapt_audio_devices(cfg, tts, last_devices)
+                            capture.reopen(f"portaudio_error:{exc}")
                             continue
                         if outcome is None:
                             break
                         if outcome.trigger == "muted":
-                            continue
-                        if outcome.trigger == "idle":
-                            last_devices = _adapt_audio_devices(cfg, tts, last_devices)
                             continue
                         if outcome.trigger == "lockout":
                             continue
@@ -1289,44 +1499,49 @@ def main(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
                                 orchestrator=orchestrator,
                                 planner=planner,
                                 routine_manager=routine_manager,
+                                capture=capture,
                             )
                         finally:
+                            capture.drain_pending(clear_ring=True)
                             busy_event.clear()
                     elif oww_detector is not None:
                         try:
-                            with AudioCapture(cfg.audio) as capture:
-                                wake_hit = oww_detector.wait_for_wake_with_preroll(
-                                    capture,
-                                    stop_event,
-                                    hotkey_event=trigger_event,
-                                    mute_event=mute_event,
-                                )
-                                if wake_hit is None:
-                                    break
-                                trigger, pre_roll = wake_hit
-                                if trigger == "muted":
-                                    clear_audio_buffer(pre_roll)
-                                    continue
-                                busy_event.set()
-                                print(f"[Swiby] Triggered ({trigger}). Listening... speak now.")
-                                post_wake_timeout = (
-                                    None
-                                    if trigger == "hotkey"
-                                    else min(1.8, cfg.vad.no_speech_timeout_s)
-                                )
-                                audio = capture_post_wake_audio(
-                                    vad,
-                                    capture,
-                                    trigger,
-                                    pre_roll,
-                                    should_abort=lambda: stop_event.is_set() or mute_event.is_set(),
-                                    no_speech_timeout_s=post_wake_timeout,
-                                )
+                            wake_hit = oww_detector.wait_for_wake_with_preroll(
+                                capture,
+                                stop_event,
+                                hotkey_event=trigger_event,
+                                mute_event=mute_event,
+                                on_idle=on_idle_check if cfg.audio.auto_adapt_devices else None,
+                                idle_timeout_s=cfg.audio.device_check_interval_s,
+                            )
+                            if wake_hit is None:
+                                break
+                            trigger, pre_roll = wake_hit
+                            if trigger == "muted":
+                                clear_audio_buffer(pre_roll)
+                                continue
+                            busy_event.set()
+                            print(f"[Swiby] Triggered ({trigger}). Listening... speak now.")
+                            post_wake_timeout = (
+                                None
+                                if trigger == "hotkey"
+                                else min(1.8, cfg.vad.no_speech_timeout_s)
+                            )
+                            audio = capture_post_wake_audio(
+                                vad,
+                                capture,
+                                trigger,
+                                pre_roll,
+                                should_abort=lambda: stop_event.is_set() or mute_event.is_set(),
+                                no_speech_timeout_s=post_wake_timeout,
+                                pre_roll_seconds=cfg.audio.pre_roll_seconds,
+                            )
                         except sd.PortAudioError as exc:
                             busy_event.clear()
-                            logger.warning("Audio device interrupted (%s); re-adapting...", exc)
+                            logger.warning("Audio device interrupted (%s); reopening...", exc)
                             time.sleep(0.5)
                             last_devices = _adapt_audio_devices(cfg, tts, last_devices)
+                            capture.reopen(f"portaudio_error:{exc}")
                             continue
                         try:
                             handle_openwakeword_wake(
@@ -1348,15 +1563,19 @@ def main(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
                                 orchestrator=orchestrator,
                                 planner=planner,
                                 routine_manager=routine_manager,
+                                capture=capture,
                             )
                         finally:
+                            capture.drain_pending(clear_ring=True)
                             busy_event.clear()
                     else:
                         if not trigger_event.wait(timeout=0.25):
+                            on_idle_check()
                             continue
                         trigger_event.clear()
-                        last_devices = _adapt_audio_devices(cfg, tts, last_devices)
+                        on_idle_check()
                         busy_event.set()
+                        hk_pre_roll = capture.get_pre_roll(cfg.audio.pre_roll_seconds)
                         try:
                             run_once(
                                 cfg,
@@ -1375,12 +1594,17 @@ def main(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
                                 orchestrator=orchestrator,
                                 planner=planner,
                                 routine_manager=routine_manager,
+                                capture=capture,
+                                pre_roll=hk_pre_roll,
                             )
                         except sd.PortAudioError as exc:
-                            logger.warning("Audio device interrupted (%s); re-adapting...", exc)
+                            logger.warning("Audio device interrupted (%s); reopening...", exc)
                             time.sleep(0.5)
                             last_devices = _adapt_audio_devices(cfg, tts, last_devices)
+                            capture.reopen(f"portaudio_error:{exc}")
                         finally:
+                            clear_audio_buffer(hk_pre_roll)
+                            capture.drain_pending(clear_ring=True)
                             busy_event.clear()
                             if not stop_event.is_set():
                                 print(f"[Swiby] Press {cfg.hotkey.push_to_talk} to speak.")
@@ -1388,6 +1612,12 @@ def main(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
                 stop_event.set()
                 print("\n[Swiby] Shutting down.")
             finally:
+                capture.stop()
+                logger.debug(
+                    "Audio capture closed (open_count=%d, reopen_count=%d).",
+                    capture.open_count,
+                    capture.reopen_count,
+                )
                 productivity_agent.shutdown(wait=False)
 
 

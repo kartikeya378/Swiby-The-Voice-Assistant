@@ -19,6 +19,7 @@ from kb.embeddings import (
     find_local_hf_snapshot as _find_local_hf_snapshot,
     get_shared_minilm_encoder,
 )
+from nlu.corrector import DEFAULT_FILLER_WORDS, clean_command_fillers_and_duplicates
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,13 @@ _QUESTION_PREFIX_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _NO_QUESTION_AUTO_INTENTS = frozenset({"security_lock", "knowledge_forget", "system_exit"})
+_EXACT_ONLY_INTENTS = frozenset({"system_undo"})
+_DRY_RUN_PIVOT_RE = re.compile(
+    r"^(?P<prefix>.*?)\b(?P<cond>(?:if|f)\s+i)\s+(?P<verb>[a-z]+)\b[,:\s]+(?P<command>.+)$",
+    flags=re.IGNORECASE,
+)
+_SHORT_DRY_RUN_PREFIXES = frozenset({"do", "would you do", "what do", "you do", "do you do"})
+_DRY_RUN_VERBS = frozenset({"said", "say", "set"})
 
 
 def _is_web_intent(intent: str) -> bool:
@@ -156,10 +164,44 @@ class _RegexRule:
     pattern: re.Pattern[str]
 
 
-def _normalize_for_match(text: str) -> str:
-    """Strip outer sentence punctuation and collapse internal whitespace."""
+def _normalize_for_match(
+    text: str,
+    filler_words: Iterable[str] = DEFAULT_FILLER_WORDS,
+) -> str:
+    """Strip fillers, duplicate words, outer sentence punctuation, and collapse whitespace."""
     cleaned = re.sub(r"[!?.\"]+$", "", text.strip())
+    cleaned = clean_command_fillers_and_duplicates(cleaned, filler_words)
     return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _match_fuzzy_dry_run(norm: str) -> IntentMatch | None:
+    """Match noisy dry-run queries only when 'if i said/say/set' (or close) is present."""
+    hit = _DRY_RUN_PIVOT_RE.match(norm)
+    if not hit:
+        return None
+    verb = hit.group("verb").strip().lower()
+    if verb not in _DRY_RUN_VERBS and fuzz.ratio(verb, "said") < 70.0:
+        return None
+    cmd = hit.group("command").strip()
+    if not cmd:
+        return None
+    prefix_norm = re.sub(r"[^a-z\s]", " ", hit.group("prefix").lower())
+    prefix_norm = re.sub(r"\s+", " ", prefix_norm).strip()
+    if prefix_norm in _SHORT_DRY_RUN_PREFIXES:
+        return IntentMatch(
+            intent="plan_dry_run",
+            params={"command": cmd},
+            confidence=0.90,
+            matched_by="regex",
+        )
+    if fuzz.ratio(f"{prefix_norm} if i said".strip(), "what would you do if i said") >= 70.0:
+        return IntentMatch(
+            intent="plan_dry_run",
+            params={"command": cmd},
+            confidence=0.90,
+            matched_by="regex",
+        )
+    return None
 
 
 def parse_spelled_word(spoken_letters: str) -> str:
@@ -211,6 +253,7 @@ class IntentRouter:
         low_confidence_threshold: float = 0.40,
         exit_phrases: Iterable[str] = _DEFAULT_EXIT_PHRASES,
         wake_variants: Iterable[str] = _DEFAULT_WAKE_SUFFIXES,
+        filler_words: Iterable[str] = DEFAULT_FILLER_WORDS,
         encoder: SentenceEncoderBackend | None = None,
         model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
         cache_dir: Path | None = None,
@@ -228,6 +271,9 @@ class IntentRouter:
             {variant.strip().lower() for variant in wake_variants if variant.strip()},
             key=len,
             reverse=True,
+        )
+        self._filler_words = tuple(
+            str(w).strip().lower() for w in filler_words if str(w).strip()
         )
         self._encoder: SentenceEncoderBackend | None = encoder
         self._model_name = model_name
@@ -371,7 +417,7 @@ class IntentRouter:
                 matched_by="regex",
             )
 
-        norm = _normalize_for_match(cleaned)
+        norm = _normalize_for_match(cleaned, self._filler_words)
         norm_lower = norm.lower()
         if norm_lower in self._exact_map:
             intent_name = self._exact_map[norm_lower]
@@ -400,6 +446,10 @@ class IntentRouter:
                         matched_by="regex",
                     )
 
+        dry_hit = _match_fuzzy_dry_run(norm)
+        if dry_hit is not None:
+            return dry_hit
+
         return None
 
     def _best_rapidfuzz(
@@ -412,6 +462,8 @@ class IntentRouter:
         best_phrase = ""
         best_score = -1.0
         for entry in self._examples:
+            if entry.intent in _EXACT_ONLY_INTENTS:
+                continue
             if not include_web and _is_web_intent(entry.intent):
                 continue
             score = fuzz.token_sort_ratio(norm_lower, entry.phrase.lower()) / 100.0
@@ -448,6 +500,8 @@ class IntentRouter:
         best_idx = -1
         best_sim = -1.0
         for idx, entry in enumerate(self._examples):
+            if entry.intent in _EXACT_ONLY_INTENTS:
+                continue
             if not include_web and _is_web_intent(entry.intent):
                 continue
             val = float(sims[idx])
@@ -466,7 +520,7 @@ class IntentRouter:
         if not cleaned:
             return None
 
-        norm = _normalize_for_match(cleaned)
+        norm = _normalize_for_match(cleaned, self._filler_words)
         norm_lower = norm.lower()
 
         # Priority guard: "Tell me about X" always yields to any confident non-web intent.

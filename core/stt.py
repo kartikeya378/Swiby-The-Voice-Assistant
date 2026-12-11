@@ -12,11 +12,13 @@ from core.config import SttConfig
 
 @dataclass(frozen=True)
 class TranscriptionResult:
-    """Transcript text paired with Whisper language detection metadata."""
+    """Transcript text paired with Whisper language and confidence metadata."""
 
     text: str
     language: str | None
     language_probability: float | None
+    avg_logprob: float | None = None
+    no_speech_prob: float | None = None
 
 
 class WhisperSTT:
@@ -41,6 +43,10 @@ class WhisperSTT:
             return TranscriptionResult(text="", language=None, language_probability=None)
 
         samples = np.ascontiguousarray(audio, dtype=np.float32)
+        # Never send pure silence to Whisper, because initial_prompt can be echoed back.
+        if float(np.max(np.abs(samples))) < 1e-4:
+            return TranscriptionResult(text="", language=None, language_probability=None)
+
         kwargs: dict[str, Any] = {
             "language": self._config.language,
             "beam_size": self._config.beam_size,
@@ -53,12 +59,25 @@ class WhisperSTT:
         if self._config.hotwords:
             kwargs["hotwords"] = self._config.hotwords
         segments, info = self._model.transcribe(samples, **kwargs)
-        parts = [seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()]
+        segments_list = list(segments)
+        parts = [seg.text.strip() for seg in segments_list if getattr(seg, "text", "").strip()]
+        logprobs = [
+            float(seg.avg_logprob)
+            for seg in segments_list
+            if getattr(seg, "avg_logprob", None) is not None
+        ]
+        no_speeches = [
+            float(seg.no_speech_prob)
+            for seg in segments_list
+            if getattr(seg, "no_speech_prob", None) is not None
+        ]
         raw_prob = getattr(info, "language_probability", None)
         return TranscriptionResult(
             text=" ".join(parts).strip(),
             language=getattr(info, "language", None),
             language_probability=float(raw_prob) if raw_prob is not None else None,
+            avg_logprob=(sum(logprobs) / len(logprobs)) if logprobs else None,
+            no_speech_prob=(sum(no_speeches) / len(no_speeches)) if no_speeches else None,
         )
 
     def transcribe(self, audio: np.ndarray) -> str:

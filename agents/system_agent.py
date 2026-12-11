@@ -866,6 +866,8 @@ class SystemAgent(Agent):
 
     def _handle_open_app(self, params: dict[str, Any]) -> AgentResult:
         raw_app = str(params.get("app", "")).strip()
+        if raw_app.lower() in {"it", "that", "this", "one"}:
+            return AgentResult(False, "Which one do you mean?")
         app = self._resolve_app(raw_app)
         has_verifier = (
             self._actions.is_app_running_fn is not None
@@ -913,6 +915,8 @@ class SystemAgent(Agent):
 
     def _handle_close_app(self, params: dict[str, Any]) -> AgentResult:
         raw_app = str(params.get("app", "")).strip()
+        if raw_app.lower() in {"it", "that", "this", "one"}:
+            return AgentResult(False, "Which one do you mean?")
         app = self._resolve_app(raw_app)
         if app is None or app.source != "config":
             blocked = self._is_blocked_query(raw_app)
@@ -1013,9 +1017,9 @@ class SystemAgent(Agent):
 
             step = int(level_raw) if level_raw is not None else self._config.default_volume_step
             prev_volume = self._actions.get_volume_fn()
-            if direction == "up" or action in {"increase", "raise"}:
+            if direction == "up" or action in {"increase", "raise"} or "up" in norm:
                 new_level = self._actions.set_volume_fn(prev_volume + step)
-            elif direction == "down" or action in {"lower", "decrease"}:
+            elif direction == "down" or action in {"lower", "decrease"} or "down" in norm:
                 new_level = self._actions.set_volume_fn(prev_volume - step)
             elif level_raw is not None:
                 new_level = self._actions.set_volume_fn(int(level_raw))

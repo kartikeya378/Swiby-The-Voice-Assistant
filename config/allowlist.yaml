@@ -121,3 +121,31 @@ web:
     - "lite.duckduckgo.com"
   # Feed list lives in config/rss_feeds.yaml (kept separate from code).
   rss_feeds: []
+
+# Explicitly allowlisted search & watch targets for MediaAgent.
+media:
+  allowed_url_hosts:
+    - "www.youtube.com"
+    - "music.youtube.com"
+    # Search-only entry: Spotify web search results URL (cannot start playback; no login).
+    - "open.spotify.com"
+  allowed_uri_schemes:
+    - "https"
+  watch_templates:
+    youtube: "https://www.youtube.com/watch?v={video_id}"
+    youtube_music: "https://music.youtube.com/watch?v={video_id}"
+  search_templates:
+    youtube: "https://www.youtube.com/results?search_query={query}"
+    youtube_music: "https://music.youtube.com/search?q={query}"
+    # Search-only: opens Spotify web search results with no automatic track start.
+    spotify: "https://open.spotify.com/search/{query}"
+  # Labelled external media-provider exception:
+  # yt-dlp==2026.12.6 contacts YouTube directly using its own internal HTTP client
+  # during ytsearch5:<query> metadata resolution (extract_flat=True, skip_download=True).
+  # Only the hostname empirically observed in live ytsearch5 probing is listed here.
+  media_provider_hosts:
+    yt_dlp:
+      - "www.youtube.com"
+    # Disabled by default; only contacted if media.resolver_provider: "youtube_api" is enabled.
+    youtube_api_v3:
+      - "www.googleapis.com"

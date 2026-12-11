@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import logging
+import math
 from pathlib import Path
 import queue
+import threading
 from typing import Any
 import wave
 
@@ -239,16 +242,72 @@ def get_default_devices(refresh: bool = False) -> AudioDeviceSnapshot:
 
 
 class AudioCapture:
-    """Context-managed mono microphone stream yielding fixed-size float32 chunks."""
+    """Persistent mono microphone stream with ring-buffer pre-roll and queue."""
 
-    def __init__(self, config: AudioConfig, max_queue_chunks: int = 256) -> None:
+    def __init__(
+        self,
+        config: AudioConfig,
+        max_queue_chunks: int = 256,
+        device: int | str | None = None,
+    ) -> None:
         self._config = config
+        self._explicit_device = device
         self._queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=max_queue_chunks)
+        ring_chunks = max(
+            1,
+            math.ceil((config.ring_buffer_seconds * config.sample_rate) / config.block_size),
+        )
+        self._ring_buffer: deque[np.ndarray] = deque(maxlen=ring_chunks)
+        self._ring_lock = threading.Lock()
         self._stream: sd.InputStream | None = None
         self._stream_sample_rate: int = config.sample_rate
         self._resample_buffer: np.ndarray = np.empty(0, dtype=np.float32)
+        self._open_count: int = 0
+        self._reopen_count: int = 0
+        self._active_device_idx: int | None = None
+        self._active_device_name: str | None = None
+        self._active_device_key: tuple[int | None, str | None] = (None, None)
+
+    @property
+    def open_count(self) -> int:
+        """Total number of times the PortAudio input stream has been opened."""
+        return self._open_count
+
+    @property
+    def reopen_count(self) -> int:
+        """Number of times the stream was reopened after startup."""
+        return self._reopen_count
+
+    @property
+    def active_device_index(self) -> int | None:
+        """Device index currently bound to the input stream, if known."""
+        return self._active_device_idx
+
+    @property
+    def active_device_name(self) -> str | None:
+        """Human-readable name of the active input device."""
+        return self._active_device_name
+
+    @property
+    def active_sample_rate(self) -> int:
+        """Hardware sample rate used by the open input stream."""
+        return self._stream_sample_rate
+
+    @property
+    def is_open(self) -> bool:
+        """Return True while an InputStream handle is held open."""
+        return self._stream is not None
+
+    def _append_ring_chunk(self, chunk: np.ndarray) -> None:
+        ring_copy = np.array(chunk, dtype=np.float32, copy=True)
+        with self._ring_lock:
+            if self._ring_buffer.maxlen and len(self._ring_buffer) >= self._ring_buffer.maxlen:
+                evicted = self._ring_buffer.popleft()
+                clear_audio_buffer(evicted)
+            self._ring_buffer.append(ring_copy)
 
     def _enqueue_chunk(self, chunk: np.ndarray) -> None:
+        self._append_ring_chunk(chunk)
         try:
             self._queue.put_nowait(chunk)
         except queue.Full:
@@ -258,6 +317,45 @@ class AudioCapture:
             except queue.Empty:
                 pass
             self._queue.put_nowait(chunk)
+
+    def get_pre_roll(self, seconds: float | None = None) -> np.ndarray | None:
+        """Return up to ``seconds`` of recent mono audio from the ring buffer."""
+        dur = self._config.pre_roll_seconds if seconds is None else seconds
+        if dur <= 0.0:
+            return None
+        needed_samples = int(round(dur * self._config.sample_rate))
+        if needed_samples <= 0:
+            return None
+        with self._ring_lock:
+            if not self._ring_buffer:
+                return None
+            chunks = [np.array(item, dtype=np.float32, copy=True) for item in self._ring_buffer]
+        combined = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
+        for item in chunks:
+            clear_audio_buffer(item)
+        if combined.size > needed_samples:
+            tail = np.array(combined[-needed_samples:], dtype=np.float32, copy=True)
+            clear_audio_buffer(combined)
+            return tail
+        return np.array(combined, dtype=np.float32, copy=True)
+
+    def drain_pending(self, clear_ring: bool = False) -> int:
+        """Drop queued audio (and optionally ring buffer) without closing the stream."""
+        drained = 0
+        clear_audio_buffer(self._resample_buffer)
+        self._resample_buffer = np.empty(0, dtype=np.float32)
+        while True:
+            try:
+                chunk = self._queue.get_nowait()
+                clear_audio_buffer(chunk)
+                drained += 1
+            except queue.Empty:
+                break
+        if clear_ring:
+            with self._ring_lock:
+                while self._ring_buffer:
+                    clear_audio_buffer(self._ring_buffer.popleft())
+        return drained
 
     def _callback(
         self,
@@ -296,7 +394,12 @@ class AudioCapture:
         block_size: int,
         device: int | str | None = None,
     ) -> sd.InputStream:
-        target_device = self._config.input_device if device is None else device
+        if device is not None:
+            target_device: int | str | None = device
+        elif self._explicit_device is not None:
+            target_device = self._explicit_device
+        else:
+            target_device = self._config.input_device
         stream = sd.InputStream(
             samplerate=sample_rate,
             channels=self._config.channels,
@@ -308,21 +411,60 @@ class AudioCapture:
         stream.start()
         return stream
 
-    def start(self) -> None:
+    def _record_open_state(
+        self,
+        *,
+        device_idx: int | None,
+        device_name: str | None,
+        sample_rate: int,
+        reason: str,
+    ) -> None:
+        self._open_count += 1
+        self._active_device_idx = device_idx
+        self._active_device_name = device_name
+        self._active_device_key = (device_idx, device_name)
+        logger.debug(
+            "Audio input stream opened (open_count=%d, reopen_count=%d, reason=%s, device=%r, rate=%d Hz).",
+            self._open_count,
+            self._reopen_count,
+            reason,
+            device_name or device_idx or "default",
+            sample_rate,
+        )
+
+    def start(self, reason: str = "startup") -> None:
         """Open and start the sounddevice InputStream, adapting to device sample rates."""
         if self._stream is not None:
             return
         self._resample_buffer = np.empty(0, dtype=np.float32)
         target_sr = self._config.sample_rate
         target_block = self._config.block_size
-        pref_idx, pref_name, pref_sr = select_preferred_input_device(self._config)
-        chosen_device: int | str | None = (
-            pref_idx if pref_idx is not None else self._config.input_device
-        )
+        pref_idx: int | None = None
+        pref_name: str | None = None
+        pref_sr: float | None = None
+        if self._explicit_device is not None:
+            chosen_device: int | str | None = self._explicit_device
+            try:
+                dev_info = sd.query_devices(self._explicit_device, kind="input")
+                pref_name = str(dev_info.get("name", self._explicit_device))
+                pref_sr = float(dev_info.get("default_samplerate", target_sr))
+                if isinstance(self._explicit_device, int):
+                    pref_idx = self._explicit_device
+            except Exception:
+                pref_name = str(self._explicit_device)
+        else:
+            pref_idx, pref_name, pref_sr = select_preferred_input_device(self._config)
+            chosen_device = pref_idx if pref_idx is not None else self._config.input_device
 
         try:
             self._stream_sample_rate = target_sr
             self._stream = self._open_stream(target_sr, target_block, device=chosen_device)
+            self._record_open_state(
+                device_idx=pref_idx,
+                device_name=pref_name,
+                sample_rate=target_sr,
+                reason=reason,
+            )
             if pref_name is not None:
                 logger.info("Opened headset/external input '%s' at %d Hz.", pref_name, target_sr)
             return
@@ -331,12 +473,19 @@ class AudioCapture:
                 raise
             logger.warning("Input open at %d Hz failed (%s); adapting device...", target_sr, first_err)
 
-        snap = get_default_devices(refresh=self._config.input_device is None)
-        pref_idx, pref_name, pref_sr = select_preferred_input_device(self._config)
-        chosen_device = pref_idx if pref_idx is not None else self._config.input_device
+        snap = get_default_devices(refresh=self._explicit_device is None and self._config.input_device is None)
+        if self._explicit_device is None:
+            pref_idx, pref_name, pref_sr = select_preferred_input_device(self._config)
+            chosen_device = pref_idx if pref_idx is not None else self._config.input_device
         try:
             self._stream_sample_rate = target_sr
             self._stream = self._open_stream(target_sr, target_block, device=chosen_device)
+            self._record_open_state(
+                device_idx=pref_idx,
+                device_name=pref_name or snap.input_name,
+                sample_rate=target_sr,
+                reason=f"{reason}:adapted",
+            )
             return
         except sd.PortAudioError:
             fallback_sr = int(pref_sr or snap.input_sample_rate or 48000)
@@ -346,18 +495,44 @@ class AudioCapture:
                     fallback_sr = 48000
             fallback_block = max(1, round(target_block * fallback_sr / target_sr))
             self._stream_sample_rate = fallback_sr
+            resolved_name = pref_name or snap.input_name or "default"
             logger.info(
                 "Opening input device '%s' at native %d Hz and resampling to %d Hz.",
-                pref_name or snap.input_name or "default",
+                resolved_name,
                 fallback_sr,
                 target_sr,
             )
             self._stream = self._open_stream(
                 fallback_sr, fallback_block, device=chosen_device
             )
+            self._record_open_state(
+                device_idx=pref_idx,
+                device_name=resolved_name,
+                sample_rate=fallback_sr,
+                reason=f"{reason}:resampled",
+            )
+
+    def reopen(self, reason: str) -> None:
+        """Close and reopen the stream with a logged reason."""
+        logger.info("Reopening audio input stream (reason=%s).", reason)
+        self.stop()
+        self._reopen_count += 1
+        self.start(reason=reason)
+
+    def check_device_change(self) -> str | None:
+        """Return a reason string if the stream died or preferred device changed."""
+        if self._stream is not None and not self._stream.active:
+            return "stream_inactive"
+        if self._explicit_device is not None or not self._config.auto_adapt_devices:
+            return None
+        pref_idx, pref_name, _ = select_preferred_input_device(self._config)
+        new_key = (pref_idx, pref_name)
+        if self._open_count > 0 and new_key != self._active_device_key:
+            return f"preferred_device_changed:{self._active_device_name!r}->{pref_name!r}"
+        return None
 
     def stop(self) -> None:
-        """Stop, close, and drain any queued raw audio chunks."""
+        """Stop, close, and drain any queued raw audio and ring buffers."""
         if self._stream is not None:
             try:
                 self._stream.stop()
@@ -367,14 +542,7 @@ class AudioCapture:
                 self._stream.close()
             finally:
                 self._stream = None
-        clear_audio_buffer(self._resample_buffer)
-        self._resample_buffer = np.empty(0, dtype=np.float32)
-        while not self._queue.empty():
-            try:
-                chunk = self._queue.get_nowait()
-                clear_audio_buffer(chunk)
-            except queue.Empty:
-                break
+        self.drain_pending(clear_ring=True)
 
     def read_chunk(self, timeout: float = 0.5) -> np.ndarray | None:
         """Return the next captured audio chunk, or raise PortAudioError if device lost."""

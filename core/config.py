@@ -24,6 +24,8 @@ class AudioConfig:
     device_check_interval_s: float = 3.0
     normalize_target_peak: float = 0.7
     normalize_max_gain: float = 6.0
+    pre_roll_seconds: float = 0.6
+    ring_buffer_seconds: float = 2.0
 
 
 @dataclass(frozen=True)
@@ -144,6 +146,25 @@ class NluConfig:
     exit_phrases: tuple[str, ...] = ("bye", "bye bye", "bye-bye", "goodbye")
     speak_on_exit: bool = False
     followup_window_seconds: float = 8.0
+    filler_words: tuple[str, ...] = (
+        "all set",
+        "and then",
+        "can you",
+        "could you",
+        "would you",
+        "then",
+        "now",
+        "okay",
+        "ok",
+        "so",
+        "hey",
+        "hi",
+        "hello",
+        "please",
+        "um",
+        "uh",
+        "kindly",
+    )
 
 
 @dataclass(frozen=True)
@@ -217,6 +238,30 @@ class WebAgentConfig:
 
 
 @dataclass(frozen=True)
+class MediaAgentConfig:
+    """Allowlist, media-control, and video-resolver settings for MediaAgent."""
+
+    allowlist_path: Path = Path("config/allowlist.yaml")
+    default_volume_step: int = 10
+    verify_attempts: int = 12
+    verify_sleep_s: float = 0.25
+    resolver_provider: str = "yt_dlp"
+    resolver_timeout_seconds: float = 10.0
+    resolver_cache_ttl_seconds: int = 1800
+    resolver_max_results: int = 5
+    media_session_ttl_seconds: int = 600
+    replace_previous_window: bool = True
+    single_playback: bool = True
+    close_untracked_matches: bool = True
+    window_track_timeout_seconds: float = 5.0
+    window_close_wait_seconds: float = 2.0
+    clarification_ttl_seconds: float = 30.0
+    youtube_api_enabled: bool = False
+    youtube_api_keyring_service: str = "swiby.media"
+    youtube_api_keyring_username: str = "youtube_data_api_key"
+
+
+@dataclass(frozen=True)
 class AppConfig:
     """Top-level Swiby configuration."""
 
@@ -235,6 +280,7 @@ class AppConfig:
     orchestrator: OrchestratorConfig = OrchestratorConfig()
     web: WebAgentConfig = WebAgentConfig()
     knowledge: KnowledgeConfig = KnowledgeConfig()
+    media: MediaAgentConfig = MediaAgentConfig()
 
 
 def _require_section(data: dict[str, Any], key: str) -> dict[str, Any]:
@@ -270,6 +316,10 @@ def _validate_config(cfg: AppConfig) -> None:
         raise ValueError("audio.normalize_target_peak must be between 0.0 and 1.0.")
     if cfg.audio.normalize_max_gain < 1.0:
         raise ValueError("audio.normalize_max_gain must be >= 1.0.")
+    if cfg.audio.pre_roll_seconds < 0.0:
+        raise ValueError("audio.pre_roll_seconds must be non-negative.")
+    if cfg.audio.ring_buffer_seconds < cfg.audio.pre_roll_seconds:
+        raise ValueError("audio.ring_buffer_seconds must be >= audio.pre_roll_seconds.")
     if not 0.0 <= cfg.vad.threshold <= 1.0:
         raise ValueError("vad.threshold must be between 0.0 and 1.0.")
     if cfg.vad.min_speech_peak < 0.0:
@@ -328,6 +378,22 @@ def _validate_config(cfg: AppConfig) -> None:
         raise ValueError("security.max_enroll_clip_peak must be in (min_enroll_peak, 1.0].")
     if cfg.security.min_enroll_seconds <= 0.0:
         raise ValueError("security.min_enroll_seconds must be positive.")
+    if cfg.media.resolver_provider not in {"yt_dlp", "youtube_api"}:
+        raise ValueError("media.resolver_provider must be 'yt_dlp' or 'youtube_api'.")
+    if cfg.media.resolver_timeout_seconds <= 0.0:
+        raise ValueError("media.resolver_timeout_seconds must be positive.")
+    if cfg.media.resolver_cache_ttl_seconds < 1:
+        raise ValueError("media.resolver_cache_ttl_seconds must be >= 1.")
+    if cfg.media.resolver_max_results < 1:
+        raise ValueError("media.resolver_max_results must be >= 1.")
+    if cfg.media.media_session_ttl_seconds < 1:
+        raise ValueError("media.media_session_ttl_seconds must be >= 1.")
+    if cfg.media.window_track_timeout_seconds <= 0.0:
+        raise ValueError("media.window_track_timeout_seconds must be positive.")
+    if cfg.media.window_close_wait_seconds <= 0.0:
+        raise ValueError("media.window_close_wait_seconds must be positive.")
+    if cfg.media.clarification_ttl_seconds <= 0.0:
+        raise ValueError("media.clarification_ttl_seconds must be positive.")
 
 
 def load_config(config_path: Path) -> AppConfig:
@@ -377,6 +443,9 @@ def load_config(config_path: Path) -> AppConfig:
     knowledge_raw = raw.get("knowledge") or {}
     if not isinstance(knowledge_raw, dict):
         raise ValueError("Invalid config section: 'knowledge'")
+    media_raw = raw.get("media") or {}
+    if not isinstance(media_raw, dict):
+        raise ValueError("Invalid config section: 'media'")
 
     cfg = AppConfig(
         audio=AudioConfig(
@@ -391,6 +460,8 @@ def load_config(config_path: Path) -> AppConfig:
             device_check_interval_s=float(audio_raw.get("device_check_interval_s", 3.0)),
             normalize_target_peak=float(audio_raw.get("normalize_target_peak", 0.7)),
             normalize_max_gain=float(audio_raw.get("normalize_max_gain", 6.0)),
+            pre_roll_seconds=float(audio_raw.get("pre_roll_seconds", 0.6)),
+            ring_buffer_seconds=float(audio_raw.get("ring_buffer_seconds", 2.0)),
         ),
         hotkey=HotkeyConfig(
             push_to_talk=str(hotkey_raw["push_to_talk"]),
@@ -524,6 +595,32 @@ def load_config(config_path: Path) -> AppConfig:
             ),
             speak_on_exit=bool(nlu_raw.get("speak_on_exit", False)),
             followup_window_seconds=float(nlu_raw.get("followup_window_seconds", 8.0)),
+            filler_words=tuple(
+                str(w).strip().lower()
+                for w in nlu_raw.get(
+                    "filler_words",
+                    [
+                        "all set",
+                        "and then",
+                        "can you",
+                        "could you",
+                        "would you",
+                        "then",
+                        "now",
+                        "okay",
+                        "ok",
+                        "so",
+                        "hey",
+                        "hi",
+                        "hello",
+                        "please",
+                        "um",
+                        "uh",
+                        "kindly",
+                    ],
+                )
+                if str(w).strip()
+            ),
         ),
         kb=KbConfig(
             db_path=_resolve_path(project_root, str(kb_raw.get("db_path", "data/swiby.db"))),
@@ -594,6 +691,40 @@ def load_config(config_path: Path) -> AppConfig:
             chunk_overlap_chars=max(0, int(knowledge_raw.get("chunk_overlap_chars", 100))),
             max_file_size_mb=max(0.1, float(knowledge_raw.get("max_file_size_mb", 10.0))),
             max_search_results=max(1, int(knowledge_raw.get("max_search_results", 5))),
+        ),
+        media=MediaAgentConfig(
+            allowlist_path=_resolve_path(
+                project_root, str(media_raw.get("allowlist_path", "config/allowlist.yaml"))
+            ),
+            default_volume_step=int(
+                media_raw.get("default_volume_step", system_raw.get("default_volume_step", 10))
+            ),
+            verify_attempts=max(1, int(media_raw.get("verify_attempts", 12))),
+            verify_sleep_s=max(0.05, float(media_raw.get("verify_sleep_s", 0.25))),
+            resolver_provider=str(media_raw.get("resolver_provider", "yt_dlp")).strip().lower(),
+            resolver_timeout_seconds=float(media_raw.get("resolver_timeout_seconds", 10.0)),
+            resolver_cache_ttl_seconds=int(media_raw.get("resolver_cache_ttl_seconds", 1800)),
+            resolver_max_results=int(media_raw.get("resolver_max_results", 5)),
+            media_session_ttl_seconds=int(media_raw.get("media_session_ttl_seconds", 600)),
+            replace_previous_window=bool(media_raw.get("replace_previous_window", True)),
+            single_playback=bool(media_raw.get("single_playback", True)),
+            close_untracked_matches=bool(media_raw.get("close_untracked_matches", True)),
+            window_track_timeout_seconds=float(
+                media_raw.get("window_track_timeout_seconds", 5.0)
+            ),
+            window_close_wait_seconds=float(
+                media_raw.get("window_close_wait_seconds", 2.0)
+            ),
+            clarification_ttl_seconds=float(
+                media_raw.get("clarification_ttl_seconds", 30.0)
+            ),
+            youtube_api_enabled=bool(media_raw.get("youtube_api_enabled", False)),
+            youtube_api_keyring_service=str(
+                media_raw.get("youtube_api_keyring_service", "swiby.media")
+            ),
+            youtube_api_keyring_username=str(
+                media_raw.get("youtube_api_keyring_username", "youtube_data_api_key")
+            ),
         ),
     )
     _validate_config(cfg)

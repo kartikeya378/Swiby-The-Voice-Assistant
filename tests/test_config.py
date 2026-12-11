@@ -18,18 +18,22 @@ def test_load_default_settings() -> None:
     assert cfg.audio.block_size == 512
     assert cfg.audio.auto_adapt_devices is True
     assert cfg.audio.device_check_interval_s == 3.0
+    assert cfg.audio.pre_roll_seconds == 0.6
+    assert cfg.audio.ring_buffer_seconds == 2.0
     assert cfg.audio.normalize_target_peak == 0.78
     assert cfg.audio.normalize_max_gain == 15.0
     assert cfg.vad.threshold == 0.22
     assert cfg.vad.min_speech_ms == 140
     assert cfg.vad.min_speech_peak == 0.012
-    assert cfg.stt.model_size == "base"
+    assert cfg.stt.model_size == "small"
     assert cfg.stt.compute_type == "int8"
     assert cfg.stt.device == "cpu"
+    assert cfg.stt.language == "en"
     assert cfg.stt.beam_size == 5
     assert cfg.stt.condition_on_previous_text is False
     assert cfg.stt.no_speech_threshold == 0.5
-    assert cfg.stt.hotwords is not None and "Dooby" in cfg.stt.hotwords
+    assert cfg.stt.initial_prompt is not None and "Swiby" in cfg.stt.initial_prompt
+    assert cfg.stt.hotwords is not None and "Swiby" in cfg.stt.hotwords
     assert cfg.tts.engine == "piper"
     assert cfg.tts.fallback_engine == "pyttsx3"
     assert cfg.security.delete_audio_after_stt is True
@@ -53,6 +57,8 @@ def test_load_default_settings() -> None:
     assert cfg.nlu.low_confidence_threshold == 0.40
     assert cfg.nlu.wake_word_threshold == 78.0
     assert "bye" in cfg.nlu.exit_phrases
+    assert "all set" in cfg.nlu.filler_words
+    assert "now" in cfg.nlu.filler_words
     assert cfg.nlu.speak_on_exit is False
     assert cfg.nlu.followup_window_seconds == 8.0
     assert cfg.kb.db_path.name == "swiby.db"
@@ -79,6 +85,19 @@ def test_load_default_settings() -> None:
     assert cfg.web.news_ttl_seconds == 1800
     assert cfg.web.wikipedia_ttl_seconds == 604800
     assert cfg.web.currency_ttl_seconds == 21600
+    assert cfg.media.allowlist_path.name == "allowlist.yaml"
+    assert cfg.media.resolver_provider == "yt_dlp"
+    assert cfg.media.resolver_timeout_seconds == 10.0
+    assert cfg.media.resolver_cache_ttl_seconds == 1800
+    assert cfg.media.resolver_max_results == 5
+    assert cfg.media.media_session_ttl_seconds == 600
+    assert cfg.media.replace_previous_window is True
+    assert cfg.media.single_playback is True
+    assert cfg.media.close_untracked_matches is True
+    assert cfg.media.window_track_timeout_seconds == 5.0
+    assert cfg.media.window_close_wait_seconds == 2.0
+    assert cfg.media.clarification_ttl_seconds == 30.0
+    assert cfg.media.youtube_api_enabled is False
 
 
 def test_load_config_rejects_invalid_block_size(tmp_path: Path) -> None:

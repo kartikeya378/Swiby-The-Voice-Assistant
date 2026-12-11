@@ -155,3 +155,73 @@ def test_repeated_wake_echo_and_questions_never_trigger_security_lock(tmp_path: 
         for safe_phrase in ("swiby swiby", "Why did you lock my computer?", "Did you lock the screen?"):
             hit = router.match(safe_phrase)
             assert hit is None or hit.intent != "security_lock"
+
+
+def test_context_rules_correct_connectors_and_protect_titles(tmp_path: Path) -> None:
+    real_vocab = Path(__file__).resolve().parent.parent / "config" / "vocabulary.yaml"
+    corrector = VocabularyCorrector(_make_nlu_config(real_vocab))
+
+    # Connector "dan" / "den" / "than" -> "then" after comma or app/command and before command verb.
+    assert (
+        corrector.correct("Open YouTube Music dan play relaxing music")
+        == "Open YouTube Music then play relaxing music"
+    )
+    assert (
+        corrector.correct("Open Notepad, den set a timer for five minutes")
+        == "Open Notepad, then set a timer for five minutes"
+    )
+    assert (
+        corrector.correct("Open Chrome than search for Python")
+        == "Open chrome then search for Python"
+    )
+    assert (
+        corrector.correct("Open YouTube, dan unsearch Python")
+        == "Open YouTube, then search Python"
+    )
+
+    # Search mishearings after "and" / "then" / app name and before "for" or query.
+    assert (
+        corrector.correct("Open YouTube and unsearch for Python")
+        == "Open YouTube and search for Python"
+    )
+    assert (
+        corrector.correct("Open YouTube and unsearched Python tutorial")
+        == "Open YouTube and search Python tutorial"
+    )
+    assert (
+        corrector.correct("Open YouTube and switch for Python tutorial")
+        == "Open YouTube and search for Python tutorial"
+    )
+    assert (
+        corrector.correct("Open YouTube and such for Python")
+        == "Open YouTube and search for Python"
+    )
+    assert (
+        corrector.correct("Open YouTube then serch Python")
+        == "Open YouTube then search Python"
+    )
+    assert (
+        corrector.correct("Open YouTube switch for Python")
+        == "Open YouTube search for Python"
+    )
+
+    # Protected song titles and non-boundary phrases must remain intact.
+    for protected in (
+        "play Now or Never",
+        "play Such a Fun",
+        "play Rock and Such a Song",
+        "play Dan the Man",
+        "Open chrome and switch tab",
+        "Open chrome and switch to YouTube",
+        "bigger than open chrome",
+        "Now, such fun!",
+    ):
+        assert corrector.correct(protected) == protected
+
+    # Calling add_word on a copied vocab file must preserve context_rules.
+    copied_vocab = tmp_path / "vocabulary.yaml"
+    copied_vocab.write_text(real_vocab.read_text(encoding="utf-8"), encoding="utf-8")
+    copied_corrector = VocabularyCorrector(_make_nlu_config(copied_vocab))
+    copied_corrector.add_word("spotify")
+    reloaded = VocabularyCorrector(_make_nlu_config(copied_vocab))
+    assert reloaded.correct("Open chrome than open Notepad") == "Open chrome then open Notepad"

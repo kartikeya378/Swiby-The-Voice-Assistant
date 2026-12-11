@@ -490,3 +490,65 @@ def test_warn_if_threshold_unsafe_warns_below_point_four(capsys) -> None:
     )
     warn_if_threshold_unsafe(safe_cfg)
     assert capsys.readouterr().out == ""
+
+
+def test_emit_and_speak_logs_stt_probs_and_run_once_reuses_persistent_capture(caplog) -> None:
+    import logging
+    from main import _emit_and_speak, run_once
+    from core.stt import TranscriptionResult
+
+    base_cfg = load_config(Path(__file__).resolve().parent.parent / "config" / "settings.yaml")
+    tts = _DummyTts()
+    caplog.set_level(logging.INFO, logger="main")
+
+    res = TranscriptionResult(
+        text="open notepad",
+        language="en",
+        language_probability=0.99,
+        avg_logprob=-0.21,
+        no_speech_prob=0.03,
+    )
+    _emit_and_speak(base_cfg, res, 1.2, 0.4, tts)
+    assert "avg_logprob=-0.210" in caplog.text
+    assert "no_speech_prob=0.030" in caplog.text
+
+    # Passed persistent capture must be reused (not stopped/closed) and queried for pre-roll.
+    class _PersistentCaptureStub:
+        def __init__(self) -> None:
+            self.stopped = False
+            self.pre_roll_calls = 0
+
+        def get_pre_roll(self, _sec: float | None = None) -> np.ndarray:
+            self.pre_roll_calls += 1
+            return np.full(512, 0.05, dtype=np.float32)
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    class _PreRollCheckVad:
+        def __init__(self) -> None:
+            self.saw_initial = False
+
+        def record_utterance(
+            self,
+            _src,
+            should_abort=None,
+            no_speech_timeout_s=None,
+            initial_audio=None,
+        ) -> np.ndarray | None:
+            _ = should_abort, no_speech_timeout_s
+            self.saw_initial = initial_audio is not None and initial_audio.size == 512
+            return None
+
+    cap_stub = _PersistentCaptureStub()
+    vad_stub = _PreRollCheckVad()
+    run_once(
+        base_cfg,
+        vad_stub,  # type: ignore[arg-type]
+        _DummyStt("ignored"),
+        tts,
+        capture=cap_stub,  # type: ignore[arg-type]
+    )
+    assert cap_stub.pre_roll_calls == 1
+    assert cap_stub.stopped is False
+    assert vad_stub.saw_initial is True

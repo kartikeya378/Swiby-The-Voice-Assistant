@@ -31,3 +31,4 @@ sqlite-vec==0.1.9
 sqlcipher3-wheels==0.5.7
 pypdf==7.3.1
 python-docx==1.2.0
+yt-dlp==2026.12.6

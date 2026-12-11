@@ -9,7 +9,7 @@ import math
 from pathlib import Path
 import threading
 import time
-from typing import Protocol
+from typing import Callable, Protocol
 
 import numpy as np
 
@@ -222,9 +222,12 @@ class WakeDetector:
         stop_event: threading.Event,
         hotkey_event: threading.Event | None = None,
         mute_event: threading.Event | None = None,
+        on_idle: Callable[[], None] | None = None,
+        idle_timeout_s: float = 3.0,
     ) -> tuple[str, np.ndarray | None] | None:
         """Block until wake triggers, hotkey triggers, or stop_event sets; return (trigger, pre_roll)."""
         self.reset()
+        last_idle_check = time.monotonic()
         try:
             while not stop_event.is_set():
                 if mute_event is not None and mute_event.is_set():
@@ -240,6 +243,9 @@ class WakeDetector:
 
                 chunk = source.read_chunk(timeout=0.1)
                 if chunk is None:
+                    if on_idle is not None and (time.monotonic() - last_idle_check) >= idle_timeout_s:
+                        last_idle_check = time.monotonic()
+                        on_idle()
                     continue
 
                 try:
@@ -315,6 +321,7 @@ class VadSttWakeDetector:
         return_on_idle: bool = False,
         idle_timeout_s: float | None = None,
         mute_event: threading.Event | None = None,
+        on_idle: Callable[[], None] | None = None,
     ) -> WakeOutcome | None:
         """Listen for a wake-prefixed (or active follow-up) utterance or hotkey."""
         def should_abort() -> bool:
@@ -324,13 +331,22 @@ class VadSttWakeDetector:
                 or (mute_event is not None and mute_event.is_set())
             )
 
+        seed_pre_roll: np.ndarray | None = (
+            source.get_pre_roll(self._audio.pre_roll_seconds)
+            if hasattr(source, "get_pre_roll")
+            else None
+        )
+
         while not stop_event.is_set():
             if mute_event is not None and mute_event.is_set():
+                clear_audio_buffer(seed_pre_roll)
+                seed_pre_roll = None
                 if hotkey_event is not None and hotkey_event.is_set():
                     hotkey_event.clear()
                 return WakeOutcome(trigger="muted")
             if self._lockout is not None:
                 if self._lockout.is_locked_out:
+                    clear_audio_buffer(seed_pre_roll)
                     return WakeOutcome(trigger="lockout")
                 remaining = self._lockout.cooldown_remaining_s()
                 if remaining > 0.0:
@@ -338,14 +354,27 @@ class VadSttWakeDetector:
                     continue
 
             if hotkey_event is not None and hotkey_event.is_set():
+                clear_audio_buffer(seed_pre_roll)
                 hotkey_event.clear()
                 return WakeOutcome(trigger="hotkey")
 
-            audio = self._vad.record_utterance(
-                source,
-                should_abort=should_abort,
-                no_speech_timeout_s=idle_timeout_s,
-            )
+            try:
+                if seed_pre_roll is not None:
+                    audio = self._vad.record_utterance(
+                        source,
+                        should_abort=should_abort,
+                        no_speech_timeout_s=idle_timeout_s,
+                        initial_audio=seed_pre_roll,
+                    )
+                else:
+                    audio = self._vad.record_utterance(
+                        source,
+                        should_abort=should_abort,
+                        no_speech_timeout_s=idle_timeout_s,
+                    )
+            finally:
+                clear_audio_buffer(seed_pre_roll)
+                seed_pre_roll = None
             if mute_event is not None and mute_event.is_set():
                 clear_audio_buffer(audio)
                 if hotkey_event is not None and hotkey_event.is_set():
@@ -357,6 +386,8 @@ class VadSttWakeDetector:
                 return WakeOutcome(trigger="hotkey")
 
             if audio is None or audio.size == 0:
+                if on_idle is not None:
+                    on_idle()
                 if return_on_idle:
                     return WakeOutcome(trigger="idle")
                 continue

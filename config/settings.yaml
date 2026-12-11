@@ -13,6 +13,8 @@ audio:
   device_check_interval_s: 3.0
   normalize_target_peak: 0.78 # Boost quiet/distant speech up to this peak before verify & STT
   normalize_max_gain: 15.0   # Higher gain multiplier for wider room pickup radius
+  pre_roll_seconds: 0.6      # Audio kept from persistent ring buffer so first word is not clipped
+  ring_buffer_seconds: 2.0   # Continuous in-memory ring buffer (~2 s at 16 kHz)
 
 hotkey:
   push_to_talk: "<ctrl>+<alt>+s"
@@ -37,15 +39,15 @@ vad:
   min_speech_peak: 0.012     # Ignore quiet ambient clicks/hum below this raw peak amplitude
 
 stt:
-  model_size: "base"
+  model_size: "small"
   device: "cpu"
   compute_type: "int8"
   language: "en"
   beam_size: 5
   condition_on_previous_text: false
   no_speech_threshold: 0.5
-  initial_prompt: "Swiby, Swee-bee, Dooby. Voice commands: open Chrome, open PyCharm, open YouTube, open Notepad, open Purple Diary, set volume, set brightness, take a screenshot, take a note, set a timer, lock screen."
-  hotwords: "Swiby Swee-bee Dooby PyCharm YouTube Notepad Purple Diary"
+  initial_prompt: "Swiby, open YouTube and search for Python tutorial. Then set a timer for five minutes. Open Notepad."
+  hotwords: "Swiby"
 
 tts:
   engine: "piper"
@@ -104,6 +106,24 @@ nlu:
     - "goodbye"
   speak_on_exit: false
   followup_window_seconds: 8.0       # Follow-up commands skip wake word within this window (0 = off)
+  filler_words:
+    - "all set"
+    - "and then"
+    - "can you"
+    - "could you"
+    - "would you"
+    - "then"
+    - "now"
+    - "okay"
+    - "ok"
+    - "so"
+    - "hey"
+    - "hi"
+    - "hello"
+    - "please"
+    - "um"
+    - "uh"
+    - "kindly"
 
 kb:
   db_path: "data/swiby.db"
@@ -151,3 +171,23 @@ web:
   wikipedia_ttl_seconds: 604800
   currency_ttl_seconds: 21600
   search_ttl_seconds: 1800
+
+media:
+  allowlist_path: "config/allowlist.yaml"
+  default_volume_step: 10
+  verify_attempts: 12
+  verify_sleep_s: 0.25
+  resolver_provider: "yt_dlp"          # "yt_dlp" (default) or "youtube_api"
+  resolver_timeout_seconds: 10.0
+  resolver_cache_ttl_seconds: 1800     # 30 minutes
+  resolver_max_results: 5
+  media_session_ttl_seconds: 600       # 10 minutes before follow-up picks expire
+  replace_previous_window: true        # Close prior Swiby-launched media window before opening a new one
+  single_playback: true                # Close YouTube Music when playing YouTube, and vice versa
+  close_untracked_matches: true        # Also close untracked standalone YouTube/YouTube Music windows before new launch
+  window_track_timeout_seconds: 5.0    # Post-Popen diff polling duration
+  window_close_wait_seconds: 2.0       # Max wait for IsWindow(hwnd) == False after WM_CLOSE
+  clarification_ttl_seconds: 30.0      # Duration to hold vague "Which song or artist?" query slot
+  youtube_api_enabled: false           # Disabled by default; API key stays in OS keyring
+  youtube_api_keyring_service: "swiby.media"
+  youtube_api_keyring_username: "youtube_data_api_key"
